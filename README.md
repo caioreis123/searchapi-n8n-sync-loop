@@ -110,11 +110,31 @@ npm run typecheck
 
 Each fixture is stripped from a detached git worktree, regenerated in `--dry-run` mode, verified against all 5 gates, and scored for parameter recall and precision against the ground-truth engine source. Results are written to `eval-output/scorecard.md` and `eval-output/eval-results.json`.
 
-Expected scorecard columns produced by `renderScorecardMarkdown`:
+### Live Benchmark Results (`SearchApi/n8n-nodes-searchapi@9c6642e`, `LLM_PROVIDER=claude-cli`)
 
-```markdown
 | Model | Engine | Gates Passed | Param Recall | Param Precision | Attempts | Cost (USD) | Duration (ms) |
-```
+|---|---|---|---:|---:|---:|---:|---:|
+| `haiku` | `google_ai_overview` | PASS | 50% | 100% | 1 | $0.0109 | 50233 |
+| `haiku` | `google_news` | FAIL | 0% | 0% | 3 | $0.0495 | 226852 |
+| `haiku` | `google_jobs` | FAIL | 0% | 0% | 3 | $0.0439 | 206672 |
+| `haiku` | `redfin_search` | FAIL | 0% | 0% | 3 | $0.0442 | 210612 |
+| `haiku` | `youtube_comments` | PASS | 100% | 100% | 2 | $0.0209 | 90045 |
+| `sonnet` | `google_ai_overview` | PASS | 50% | 100% | 1 | $0.1890 | 59121 |
+| `sonnet` | `google_news` | PASS | 94% | 100% | 2 | $0.6249 | 193504 |
+| `sonnet` | `google_jobs` | PASS | 86% | 75% | 2 | $0.5326 | 166021 |
+| `sonnet` | `redfin_search` | PASS | 100% | 100% | 1 | $0.2483 | 91932 |
+| `sonnet` | `youtube_comments` | PASS | 100% | 100% | 1 | $0.2147 | 79272 |
+
+**What the numbers show:**
+- **`haiku` alone:** `2/5` passed (`40%`), averaging `$0.0159` on passing engines, failing cleanly on larger enum-heavy engines (`google_news`, `google_jobs`, `redfin_search`).
+- **`sonnet` alone:** `5/5` passed (`100%`), averaging `$0.3619` per engine (`100%` precision on `4/5` engines).
+- **Why two-tier routing works:** Attempt 1 on `haiku` resolves simpler engines (and real parameter-drift updates like `google_ai_mode`: `1` attempt, `5/5` gates passed, `$0.0158`) at **10×–17× lower cost**, while hard verification gates catch every `haiku` failure and escalate only those runs to `sonnet`—zero silent failures.
+- **Why `google_ai_overview` is `50%` recall and `google_jobs` is `86% / 75%`:** Both expose real drift between `searchapi.io/openapi/*.yaml` and the hand-authored repo files (`google_ai_overview.ts` has `link` absent from `google_ai_overview.yaml`; `google_jobs.yaml` has `latitude`/`longitude` absent from `google_jobs.ts`, while `google_jobs.ts` has `google_domain` absent from `google_jobs.yaml`).
+
+### Live Drift Scan Snapshot (`npm run detect`, `$0.00` LLM cost)
+
+- **352** OpenAPI engines discovered on `searchapi.io` vs. **58** implemented in `n8n-nodes-searchapi` (`298` missing engines, `17` existing engines with missing query parameters).
+- Also surfaced a real upstream YAML bug: `https://www.searchapi.io/openapi/gemini.yaml` has a duplicate `enum:` key at line 42 (handled via `{ uniqueKeys: false }`).
 
 ## GitHub Actions
 
@@ -129,4 +149,4 @@ Expected scorecard columns produced by `renderScorecardMarkdown`:
 1. **Non-standard pagination:** Engines with custom cursor/token pagination or multi-step response wrapping (e.g., upstream PR `#22` patterns) can fail `test/<engine>.test.mjs` or require human adjustment beyond `qs` routing.
 2. **Subjective n8n UI grouping & labels:** Assigning a new engine to the right category in `nodes/SearchApi/shared/groups.ts` or action metadata in `nodes/SearchApi/shared/actions.ts` has product-judgment tradeoffs that deterministic gates cannot fully validate.
 3. **Upstream OpenAPI spec lag:** When `searchapi.io/openapi/<engine>.yaml` lags behind docs or omits undocumented parameters, `detect` and `openapi-parity` mirror the spec rather than live API behavior.
-4. **Gate exhaustion:** If all `MAX_RETRIES + 1` attempts fail verification, the loop aborts with status `aborted_gate_failure`, exits non-zero, writes the audit log, and opens no PR—leaving the working tree in `TARGET_REPO_PATH` dirty until inspected or reset.
+4. **Gate exhaustion:** If all `MAX_RETRIES + 1` attempts fail verification (or `MAX_COST_USD` is hit), the loop aborts with `aborted_gate_failure` or `aborted_budget_exceeded`, resets the working tree in `TARGET_REPO_PATH`, writes the audit log, exits non-zero, and opens no PR.
