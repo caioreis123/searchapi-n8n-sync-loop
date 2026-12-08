@@ -1,6 +1,6 @@
 # searchapi-n8n-sync-loop
 
-An unattended, self-verifying AI loop that detects OpenAPI-to-n8n drift against `SearchApi/n8n-nodes-searchapi`, generates or updates TypeScript engine code and tests via OpenRouter, verifies changes against the target repo's gates, and opens a Draft PR on a fork.
+An unattended, self-verifying AI loop that detects OpenAPI-to-n8n drift against `SearchApi/n8n-nodes-searchapi`, generates or updates TypeScript engine code and tests via OpenRouter (CI/API) or Claude Code CLI (local subscription), verifies changes against the target repo's gates, and opens a Draft PR on a fork.
 
 ## Why Deterministic-First + Two-Tier Model Routing
 
@@ -23,7 +23,7 @@ Most of the work—discovering engines, caching OpenAPI specs, sanitizing descri
 
 1. **Discovery & Sanitized Parsing (`src/openapi/`):** Scrapes public engine slugs from `https://www.searchapi.io/docs/google`, fetches `https://www.searchapi.io/openapi/<engine>.yaml` with `If-None-Match` ETag caching into `.cache/openapi/`, and strips untrusted instruction patterns from descriptions.
 2. **Zero-LLM Drift Detection (`src/detector/`):** Scans `nodes/SearchApi/engines/*.ts` for `routing.request.qs` keys and diffs against parsed OpenAPI specs to report `missingEngines` and `parameterDrift`.
-3. **LLM Adapter & Prompt Builder (`src/llm/`):** Calls OpenRouter (`/chat/completions`) with temperature `0`, JSON response format, 2 sibling engine reference files, catalog files (`index.ts`, `groups.ts`, `actions.ts`), and `test/bing-pagination.test.mjs`.
+3. **LLM Adapter & Prompt Builder (`src/llm/`):** Selects `OpenRouterClient` (`LLM_PROVIDER=openrouter`, `/chat/completions` with temperature `0` and JSON response format) or `ClaudeCliClient` (`LLM_PROVIDER=claude-cli`, `claude -p --output-format json` with tools and MCP disabled), injecting 2 sibling engine reference files, catalog files (`index.ts`, `groups.ts`, `actions.ts`), and `test/bing-pagination.test.mjs`.
 4. **Least-Privilege Applier & Hard Verification Gates (`src/runner/apply.ts`, `src/runner/verify.ts`):**
    - Path allowlist restricts writes strictly to:
      - `nodes/SearchApi/engines/<engine>.ts`
@@ -45,6 +45,13 @@ Most of the work—discovering engines, caching OpenAPI specs, sanitizing descri
 | **Retry Cap** | `MAX_RETRIES` | `2` | Maximum 3 total attempts (1 primary + 2 escalated repair passes). |
 | **Fork-Only PRs** | `FORK_REPO` | `""` | Refuses to open a PR if `FORK_REPO` is unset; never targets upstream directly. |
 
+## Subscription vs. API (`LLM_PROVIDER`)
+
+The loop supports two interchangeable `LlmClient` adapters so local development and CI follow provider terms of service:
+
+- **Local development & evals (`LLM_PROVIDER=claude-cli`):** Runs the local `claude` CLI in isolated, non-interactive print mode (`claude -p --output-format json --no-session-persistence --disable-slash-commands --strict-mcp-config --mcp-config '{"mcpServers":{}}' --tools ''`) using your local Claude Code subscription. Defaults to `haiku` (primary) and `sonnet` (escalation) with no `OPENROUTER_API_KEY` required.
+- **GitHub Actions CI & automated runs (`LLM_PROVIDER=openrouter`, default):** Calls the OpenRouter API with `OPENROUTER_API_KEY`. Use API credentials for CI and unattended remote workflows; keep subscription auth (`claude-cli`) strictly local.
+
 ## Usage
 
 Install dependencies (Node.js 22+ required):
@@ -58,9 +65,10 @@ npm install
 | Variable | Default | Description |
 |---|---|---|
 | `LOOP_ENABLED` | `false` | Must be `'true'` to execute `run`. |
-| `OPENROUTER_API_KEY` | `""` | Required for `run` and `eval`. |
-| `OPENROUTER_PRIMARY_MODEL` | `anthropic/claude-haiku-4.5` | Initial model used on attempt 1. |
-| `OPENROUTER_ESCALATION_MODEL` | `anthropic/claude-sonnet-4.5` | Model used on repair retries. |
+| `LLM_PROVIDER` | `'openrouter'` | `'openrouter'` (CI/API) or `'claude-cli'` (local Claude Code subscription). |
+| `OPENROUTER_API_KEY` | `""` | Required for `run` and `eval` when `LLM_PROVIDER=openrouter`. |
+| `OPENROUTER_PRIMARY_MODEL` | `anthropic/claude-haiku-4.5` (or `haiku` for `claude-cli`) | Initial model used on attempt 1. |
+| `OPENROUTER_ESCALATION_MODEL` | `anthropic/claude-sonnet-4.5` (or `sonnet` for `claude-cli`) | Model used on repair retries. |
 | `MAX_COST_USD` | `0.50` | Per-run USD spend cap. |
 | `MAX_RETRIES` | `2` | Repair attempts after initial gate failure. |
 | `TARGET_REPO_PATH` | `/Users/caio.reis/caito/n8n-nodes-searchapi` | Local checkout of the target fork. |
@@ -76,12 +84,14 @@ npm run detect -- --engine google_finance
 # 2. Run sync loop in dry-run mode (generates + verifies locally, no PR)
 LOOP_ENABLED=true npm run run -- --dry-run
 LOOP_ENABLED=true npm run run -- --engine google_finance --dry-run
+LOOP_ENABLED=true LLM_PROVIDER=claude-cli npm run run -- --engine google_finance --dry-run
 
 # 3. Run full sync loop and open a Draft PR on FORK_REPO
 LOOP_ENABLED=true FORK_REPO=your-user/n8n-nodes-searchapi npm run run
 
 # 4. Run replay evaluation suite across primary and escalation models
 OPENROUTER_API_KEY=... npm run eval
+LLM_PROVIDER=claude-cli npm run eval
 
 # 5. Run unit tests and TypeScript typecheck
 npm test

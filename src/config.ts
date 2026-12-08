@@ -1,8 +1,14 @@
 import { resolve } from 'node:path';
 
+export const LLM_PROVIDER_OPENROUTER = 'openrouter';
+export const LLM_PROVIDER_CLAUDE_CLI = 'claude-cli';
+export type LlmProvider = typeof LLM_PROVIDER_OPENROUTER | typeof LLM_PROVIDER_CLAUDE_CLI;
+export const DEFAULT_LLM_PROVIDER: LlmProvider = LLM_PROVIDER_OPENROUTER;
 export const DEFAULT_OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
 export const DEFAULT_PRIMARY_MODEL = 'anthropic/claude-haiku-4.5';
 export const DEFAULT_ESCALATION_MODEL = 'anthropic/claude-sonnet-4.5';
+export const DEFAULT_CLAUDE_PRIMARY_MODEL = 'haiku';
+export const DEFAULT_CLAUDE_ESCALATION_MODEL = 'sonnet';
 export const DEFAULT_MAX_COST_USD = 0.5;
 export const DEFAULT_MAX_RETRIES = 2;
 export const DEFAULT_TARGET_REPO_PATH = '/Users/caio.reis/caito/n8n-nodes-searchapi';
@@ -23,6 +29,7 @@ export class BudgetExceededError extends Error {
 
 export interface LoopConfig {
   loopEnabled: boolean;
+  llmProvider: LlmProvider;
   openRouterApiKey: string;
   openRouterBaseUrl: string;
   primaryModel: string;
@@ -51,13 +58,32 @@ function parseMaxCostUsd(rawValue: string | undefined): number {
   return parsedValue;
 }
 
+function parseLlmProvider(rawValue: string | undefined): LlmProvider {
+  if (rawValue === undefined || rawValue.trim() === '') {
+    return DEFAULT_LLM_PROVIDER;
+  }
+  if (rawValue === LLM_PROVIDER_OPENROUTER || rawValue === LLM_PROVIDER_CLAUDE_CLI) {
+    return rawValue;
+  }
+  throw new Error(
+    `Invalid LLM_PROVIDER value "${rawValue}": expected "${LLM_PROVIDER_OPENROUTER}" or "${LLM_PROVIDER_CLAUDE_CLI}".`,
+  );
+}
+
 export function loadConfig(env: Record<string, string | undefined> = process.env): LoopConfig {
+  const llmProvider = parseLlmProvider(env.LLM_PROVIDER);
+  const defaultPrimaryModel =
+    llmProvider === LLM_PROVIDER_CLAUDE_CLI ? DEFAULT_CLAUDE_PRIMARY_MODEL : DEFAULT_PRIMARY_MODEL;
+  const defaultEscalationModel =
+    llmProvider === LLM_PROVIDER_CLAUDE_CLI ? DEFAULT_CLAUDE_ESCALATION_MODEL : DEFAULT_ESCALATION_MODEL;
+
   return {
     loopEnabled: env.LOOP_ENABLED === LOOP_ENABLED_VALUE,
+    llmProvider,
     openRouterApiKey: env.OPENROUTER_API_KEY ?? '',
     openRouterBaseUrl: env.OPENROUTER_BASE_URL ?? DEFAULT_OPENROUTER_BASE_URL,
-    primaryModel: env.OPENROUTER_PRIMARY_MODEL ?? DEFAULT_PRIMARY_MODEL,
-    escalationModel: env.OPENROUTER_ESCALATION_MODEL ?? DEFAULT_ESCALATION_MODEL,
+    primaryModel: env.OPENROUTER_PRIMARY_MODEL || defaultPrimaryModel,
+    escalationModel: env.OPENROUTER_ESCALATION_MODEL || defaultEscalationModel,
     maxCostUsd: parseMaxCostUsd(env.MAX_COST_USD),
     maxRetries: Math.floor(parsePositiveNumber(env.MAX_RETRIES, DEFAULT_MAX_RETRIES)),
     targetRepoPath: env.TARGET_REPO_PATH ?? DEFAULT_TARGET_REPO_PATH,

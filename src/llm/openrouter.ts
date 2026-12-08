@@ -1,4 +1,13 @@
 import { assertWithinBudget } from '../config.js';
+import {
+  parseGeneratedFileSet,
+  type GeneratedFileSet,
+  type LlmClient,
+  type LlmResponse,
+  type LlmUsage,
+} from './types.js';
+
+export type { GeneratedFileSet, LlmClient, LlmResponse, LlmUsage };
 
 const CHAT_COMPLETIONS_PATH = '/chat/completions';
 const HTTP_METHOD_POST = 'POST';
@@ -15,27 +24,7 @@ const MAX_ERROR_BODY_LENGTH = 300;
 const MAX_COMPLETION_TOKENS = 8192;
 const REQUEST_TIMEOUT_MS = 60_000;
 const TRAILING_SLASH_PATTERN = /\/$/;
-const MARKDOWN_JSON_FENCE_PATTERN = /^```(?:json)?\s*([\s\S]*?)\s*```$/i;
-
-export interface LlmUsage {
-  promptTokens: number;
-  completionTokens: number;
-  cachedTokens: number;
-  costUsd: number;
-}
-
-export interface GeneratedFileSet {
-  files: Array<{ path: string; content: string }>;
-  summary: string;
-  riskFlags: string[];
-}
-
-export interface LlmResponse {
-  rawText: string;
-  parsed: GeneratedFileSet;
-  usage: LlmUsage;
-  model: string;
-}
+const OPENROUTER_PROVIDER_LABEL = 'OpenRouter';
 
 interface OpenRouterApiResponse {
   model?: string;
@@ -48,13 +37,7 @@ interface OpenRouterApiResponse {
   };
 }
 
-function stripMarkdownCodeFence(rawText: string): string {
-  const trimmedText = rawText.trim();
-  const fenceMatch = MARKDOWN_JSON_FENCE_PATTERN.exec(trimmedText);
-  return fenceMatch?.[1] ? fenceMatch[1].trim() : trimmedText;
-}
-
-export class OpenRouterClient {
+export class OpenRouterClient implements LlmClient {
   private readonly apiKey: string;
   private readonly baseUrl: string;
   private readonly maxCostUsd: number;
@@ -125,22 +108,7 @@ export class OpenRouterClient {
 
     const payload = (await response.json()) as OpenRouterApiResponse;
     const rawText = payload.choices?.[0]?.message?.content ?? '';
-    const parsed = JSON.parse(stripMarkdownCodeFence(rawText)) as Partial<GeneratedFileSet>;
-
-    if (
-      !parsed ||
-      typeof parsed !== 'object' ||
-      !Array.isArray(parsed.files) ||
-      !parsed.files.every(
-        (file) =>
-          file !== null &&
-          typeof file === 'object' &&
-          typeof file.path === 'string' &&
-          typeof file.content === 'string',
-      )
-    ) {
-      throw new Error('OpenRouter response JSON must contain a "files" array of { path: string, content: string }.');
-    }
+    const parsed = parseGeneratedFileSet(rawText, OPENROUTER_PROVIDER_LABEL);
 
     const costUsd = payload.usage?.cost;
     if (typeof costUsd !== 'number' || !Number.isFinite(costUsd) || costUsd < 0) {
@@ -157,11 +125,7 @@ export class OpenRouterClient {
 
     return {
       rawText,
-      parsed: {
-        files: parsed.files,
-        summary: typeof parsed.summary === 'string' ? parsed.summary : '',
-        riskFlags: Array.isArray(parsed.riskFlags) ? parsed.riskFlags.map(String) : [],
-      },
+      parsed,
       usage,
       model: payload.model ?? params.model,
     };

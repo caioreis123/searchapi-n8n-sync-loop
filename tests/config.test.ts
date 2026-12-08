@@ -6,10 +6,28 @@ import { parseCliArgs } from '../src/cli.js';
 test('loadConfig defaults loopEnabled to false and sets safe defaults', () => {
   const config = loadConfig({});
   assert.equal(config.loopEnabled, false);
+  assert.equal(config.llmProvider, 'openrouter');
   assert.equal(config.primaryModel, 'anthropic/claude-haiku-4.5');
   assert.equal(config.escalationModel, 'anthropic/claude-sonnet-4.5');
   assert.equal(config.maxCostUsd, 0.5);
   assert.equal(config.maxRetries, 2);
+});
+
+test('loadConfig supports LLM_PROVIDER=claude-cli with Claude defaults and rejects unknown providers', () => {
+  const claudeConfig = loadConfig({ LLM_PROVIDER: 'claude-cli' });
+  assert.equal(claudeConfig.llmProvider, 'claude-cli');
+  assert.equal(claudeConfig.primaryModel, 'haiku');
+  assert.equal(claudeConfig.escalationModel, 'sonnet');
+
+  const overriddenClaudeConfig = loadConfig({
+    LLM_PROVIDER: 'claude-cli',
+    OPENROUTER_PRIMARY_MODEL: 'sonnet',
+    OPENROUTER_ESCALATION_MODEL: 'opus',
+  });
+  assert.equal(overriddenClaudeConfig.primaryModel, 'sonnet');
+  assert.equal(overriddenClaudeConfig.escalationModel, 'opus');
+
+  assert.throws(() => loadConfig({ LLM_PROVIDER: 'invalid' }), /Invalid LLM_PROVIDER/);
 });
 
 test('loadConfig accepts MAX_COST_USD=0 and rejects invalid or negative MAX_COST_USD', () => {

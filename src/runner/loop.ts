@@ -1,10 +1,17 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { assertLoopEnabled, BudgetExceededError, type LoopConfig } from '../config.js';
+import {
+  assertLoopEnabled,
+  BudgetExceededError,
+  LLM_PROVIDER_CLAUDE_CLI,
+  type LoopConfig,
+} from '../config.js';
 import { fetchOpenApiSpecs } from '../openapi/discover.js';
 import { inspectTargetRepo, type RepoEngineInfo } from '../detector/inspect-repo.js';
 import { detectDrift } from '../detector/drift.js';
 import { OpenRouterClient } from '../llm/openrouter.js';
+import { ClaudeCliClient } from '../llm/claude-cli.js';
+import type { LlmClient } from '../llm/types.js';
 import { buildGenerationPrompts, buildRepairPrompt } from '../llm/prompt.js';
 import { applyGeneratedFiles, getAllowedFilePaths } from './apply.js';
 import { runVerificationGates, type GateResult } from './verify.js';
@@ -122,11 +129,24 @@ function formatGateFailures(gates: GateResult[]): string {
     .join('\n\n');
 }
 
+function createLlmClient(config: LoopConfig, fetchImpl?: typeof fetch): LlmClient {
+  if (config.llmProvider === LLM_PROVIDER_CLAUDE_CLI) {
+    return new ClaudeCliClient({ maxCostUsd: config.maxCostUsd });
+  }
+  return new OpenRouterClient({
+    apiKey: config.openRouterApiKey,
+    baseUrl: config.openRouterBaseUrl,
+    maxCostUsd: config.maxCostUsd,
+    fetchImpl,
+  });
+}
+
 export async function runSyncLoop(options: {
   config: LoopConfig;
   targetEngine?: string;
   dryRun?: boolean;
   fetchImpl?: typeof fetch;
+  llmClient?: LlmClient;
   openRouterClient?: OpenRouterClient;
   verifyImpl?: typeof runVerificationGates;
   openPrImpl?: typeof openDraftPr;
@@ -180,14 +200,10 @@ export async function runSyncLoop(options: {
     testExample: readFileSync(join(options.config.targetRepoPath, TEST_EXAMPLE_PATH), UTF8_ENCODING),
   });
 
-  const client =
+  const client: LlmClient =
+    options.llmClient ??
     options.openRouterClient ??
-    new OpenRouterClient({
-      apiKey: options.config.openRouterApiKey,
-      baseUrl: options.config.openRouterBaseUrl,
-      maxCostUsd: options.config.maxCostUsd,
-      fetchImpl: options.fetchImpl,
-    });
+    createLlmClient(options.config, options.fetchImpl);
   const verifyFn = options.verifyImpl ?? runVerificationGates;
   const openPrFn = options.openPrImpl ?? openDraftPr;
 
