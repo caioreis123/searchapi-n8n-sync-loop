@@ -1,0 +1,24 @@
+{
+  "name": "searchapi-n8n-sync-loop",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts",
+    "detect": "tsx src/cli.ts detect",
+    "run": "tsx src/cli.ts run",
+    "eval": "tsx src/cli.ts eval"
+  },
+  "dependencies": {
+    "yaml": "^2.7.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.9.3"
+  }
+}
