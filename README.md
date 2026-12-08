@@ -130,23 +130,35 @@ Each fixture is stripped from a detached git worktree, regenerated in `--dry-run
 
 ### Live Benchmark Results (`SearchApi/n8n-nodes-searchapi@9c6642e`, `LLM_PROVIDER=claude-cli`)
 
+#### v2 (After Prefix Caching + Strict JSON Schema + Deterministic Catalog Patching, `bbe07b0`)
+
 | Model | Engine | Gates Passed | Param Recall | Param Precision | Attempts | Cost (USD) | Duration (ms) |
 |---|---|---|---:|---:|---:|---:|---:|
-| `haiku` | `google_ai_overview` | PASS | 50% | 100% | 1 | $0.0109 | 50233 |
-| `haiku` | `google_news` | FAIL | 0% | 0% | 3 | $0.0495 | 226852 |
-| `haiku` | `google_jobs` | FAIL | 0% | 0% | 3 | $0.0439 | 206672 |
-| `haiku` | `redfin_search` | FAIL | 0% | 0% | 3 | $0.0442 | 210612 |
-| `haiku` | `youtube_comments` | PASS | 100% | 100% | 2 | $0.0209 | 90045 |
-| `sonnet` | `google_ai_overview` | PASS | 50% | 100% | 1 | $0.1890 | 59121 |
-| `sonnet` | `google_news` | PASS | 94% | 100% | 2 | $0.6249 | 193504 |
-| `sonnet` | `google_jobs` | PASS | 86% | 75% | 2 | $0.5326 | 166021 |
-| `sonnet` | `redfin_search` | PASS | 100% | 100% | 1 | $0.2483 | 91932 |
-| `sonnet` | `youtube_comments` | PASS | 100% | 100% | 1 | $0.2147 | 79272 |
+| `haiku` | `google_ai_overview` | PASS | 50% | 100% | 1 | $0.0077 | 32398 |
+| `haiku` | `google_news` | PASS | 94% | 100% | 3 | $0.0417 | 184764 |
+| `haiku` | `google_jobs` | FAIL | 0% | 0% | 3 | $0.0333 | 146930 |
+| `haiku` | `redfin_search` | FAIL | 0% | 0% | 3 | $0.0385 | 194421 |
+| `haiku` | `youtube_comments` | PASS | 100% | 100% | 2 | $0.0169 | 76312 |
+| `sonnet` | `google_ai_overview` | PASS | 50% | 100% | 1 | $0.1457 | 30951 |
+| `sonnet` | `google_news` | PASS | 94% | 100% | 1 | $0.1910 | 55508 |
+| `sonnet` | `google_jobs` | PASS | 86% | 75% | 2 | $0.3281 | 74205 |
+| `sonnet` | `redfin_search` | PASS | 100% | 100% | 2 | $0.3551 | 95762 |
+| `sonnet` | `youtube_comments` | PASS | 100% | 100% | 2 | $0.2710 | 70688 |
+
+#### Before vs. After Optimization Impact (v1 `3fa041d` -> v2 `bbe07b0`)
+
+| Metric | v1 (Before) | v2 (After) | Delta |
+|---|---:|---:|---:|
+| `haiku` gate pass rate | `2/5` (40%) | `3/5` (60%) | `+20 pp` (`google_news` now passes on `haiku`) |
+| `haiku` total cost (5 engines) | `$0.1694` | `$0.1381` | `-18.5%` |
+| `sonnet` gate pass rate | `5/5` (100%) | `5/5` (100%) | unchanged |
+| `sonnet` total cost (5 engines) | `$1.8095` (`$0.3619` avg) | `$1.2909` (`$0.2582` avg) | `-28.7%` (`google_news` `-69.4%`) |
+| `sonnet` total duration (5 engines) | `589.8s` | `327.1s` | `-44.5%` |
+| Full 10-run eval wall-clock | `22m 56s` | `16m 04s` | `-29.9%` |
 
 **What the numbers show:**
-- **`haiku` alone:** `2/5` passed (`40%`), averaging `$0.0159` on passing engines, failing cleanly on larger enum-heavy engines (`google_news`, `google_jobs`, `redfin_search`).
-- **`sonnet` alone:** `5/5` passed (`100%`), averaging `$0.3619` per engine (`100%` precision on `4/5` engines).
-- **Why two-tier routing works:** Attempt 1 on `haiku` resolves simpler engines (and real parameter-drift updates like `google_ai_mode`: `1` attempt, `5/5` gates passed, `$0.0158`) at **10×–17× lower cost**, while hard verification gates catch every `haiku` failure and escalate only those runs to `sonnet`—zero silent failures.
+- **Evals acted on:** Moving static repo files into `sharedContextPrompt` and replacing full-file catalog re-emission with strict JSON Schema + `patchCatalogFiles` increased `haiku` pass rate from `40%` to `60%`, cut `sonnet` spend by `28.7%`, and cut `sonnet` latency by `44.5%`.
+- **Why two-tier routing works:** Attempt 1 on `haiku` now resolves `3/5` replay engines (and live drift updates like `google_ai_mode` at `$0.0080`) for **5×–19× less**, while hard verification gates catch the remaining `2/5` (`google_jobs`, `redfin_search`) and escalate them to `sonnet` with zero silent failures.
 - **Why `google_ai_overview` is `50%` recall and `google_jobs` is `86% / 75%`:** Both expose real drift between `searchapi.io/openapi/*.yaml` and the hand-authored repo files (`google_ai_overview.ts` has `link` absent from `google_ai_overview.yaml`; `google_jobs.yaml` has `latitude`/`longitude` absent from `google_jobs.ts`, while `google_jobs.ts` has `google_domain` absent from `google_jobs.yaml`).
 
 ### Live Drift Scan Snapshot (`npm run detect`, `$0.00` LLM cost)
