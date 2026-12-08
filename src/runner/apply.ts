@@ -1,5 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, normalize } from 'node:path';
+import { assertValidEngineName } from '../openapi/parse.js';
 
 const ENGINES_DIR_PREFIX = 'nodes/SearchApi/engines';
 const SHARED_DIR_PREFIX = 'nodes/SearchApi/shared';
@@ -15,15 +16,20 @@ function normalizeRelativePath(relativePath: string): string {
   return normalize(relativePath).replace(BACKSLASH_PATTERN, FORWARD_SLASH);
 }
 
-export function assertAllowedFilePath(engine: string, relativePath: string): void {
-  const normalizedPath = normalizeRelativePath(relativePath);
-  const allowedPaths = new Set([
+export function getAllowedFilePaths(engine: string): string[] {
+  assertValidEngineName(engine);
+  return [
     `${ENGINES_DIR_PREFIX}/${engine}.ts`,
     INDEX_FILE_PATH,
     GROUPS_FILE_PATH,
     ACTIONS_FILE_PATH,
     `${TEST_DIR_PREFIX}/${engine}.test.mjs`,
-  ]);
+  ];
+}
+
+export function assertAllowedFilePath(engine: string, relativePath: string): void {
+  const allowedPaths = new Set(getAllowedFilePaths(engine));
+  const normalizedPath = normalizeRelativePath(relativePath);
   if (!allowedPaths.has(normalizedPath)) {
     throw new Error(`Disallowed path write attempted: "${relativePath}" for engine "${engine}".`);
   }
@@ -34,6 +40,7 @@ export function applyGeneratedFiles(
   engine: string,
   files: Array<{ path: string; content: string }>,
 ): string[] {
+  assertValidEngineName(engine);
   const writtenPaths: string[] = [];
   for (const file of files) {
     assertAllowedFilePath(engine, file.path);

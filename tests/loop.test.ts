@@ -1,11 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadConfig } from '../src/config.js';
 import { runSyncLoop } from '../src/runner/loop.js';
 import { OpenRouterClient } from '../src/llm/openrouter.js';
+import { extractOwnerRepoFromRemoteUrl, openDraftPr } from '../src/handoff/pr.js';
+import type { EngineSpec } from '../src/openapi/parse.js';
 
 function createFakeTargetRepo(): string {
   const repoDir = mkdtempSync(join(tmpdir(), 'fake-n8n-'));
@@ -215,5 +218,297 @@ test('runSyncLoop repairs on retry and opens Draft PR when verification passes',
     rmSync(repoDir, { recursive: true, force: true });
     rmSync(cacheDir, { recursive: true, force: true });
     rmSync(auditLogDir, { recursive: true, force: true });
+  }
+});
+
+test('runSyncLoop records aborted_budget_exceeded audit and cleans working tree when budget cap hits', async () => {
+  const repoDir = createFakeTargetRepo();
+  const cacheDir = mkdtempSync(join(tmpdir(), 'loop-budget-cache-'));
+  const auditLogDir = mkdtempSync(join(tmpdir(), 'loop-budget-audit-'));
+  const initialIndexContent = readFileSync(join(repoDir, 'nodes', 'SearchApi', 'engines', 'index.ts'), 'utf8');
+
+  try {
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes('openapi/google_finance.yaml')) {
+        return new Response(
+          `openapi: 3.0.0\ninfo:\n  title: Google Finance\npaths:\n  /search:\n    get:\n      parameters:\n        - name: q\n          in: query\n          required: true\n          schema:\n            type: string\n`,
+          { status: 200 },
+        );
+      }
+      if (url.includes('searchapi.io/docs/')) {
+        return new Response('', { status: 200 });
+      }
+      const body = JSON.parse(String(init?.body ?? '{}')) as { model: string };
+      return new Response(
+        JSON.stringify({
+          model: body.model,
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  summary: 'Attempt 1',
+                  riskFlags: [],
+                  files: [
+                    { path: 'nodes/SearchApi/engines/google_finance.ts', content: 'export const broken = true;' },
+                    { path: 'nodes/SearchApi/engines/index.ts', content: 'export const mutated = true;' },
+                    { path: 'test/google_finance.test.mjs', content: '// orphan test' },
+                  ],
+                }),
+              },
+            },
+          ],
+          usage: { prompt_tokens: 100, completion_tokens: 50, cost: 0.01 },
+        }),
+        { status: 200 },
+      );
+    };
+
+    const config = loadConfig({
+      LOOP_ENABLED: 'true',
+      OPENROUTER_API_KEY: 'test-key',
+      TARGET_REPO_PATH: repoDir,
+      CACHE_DIR: cacheDir,
+      AUDIT_LOG_DIR: auditLogDir,
+      MAX_COST_USD: '0.01',
+      MAX_RETRIES: '2',
+    });
+
+    const audit = await runSyncLoop({
+      config,
+      targetEngine: 'google_finance',
+      dryRun: true,
+      fetchImpl: fakeFetch,
+      verifyImpl: () => ({
+        passed: false,
+        gates: [{ name: 'lint', passed: false, output: 'failed' }],
+        missingParams: ['q'],
+      }),
+    });
+
+    assert.equal(audit.status, 'aborted_budget_exceeded');
+    assert.equal(audit.attempts, 1);
+    assert.deepEqual(audit.modelsUsed, ['anthropic/claude-haiku-4.5']);
+    assert.equal(existsSync(join(auditLogDir, `${audit.runId}.json`)), true);
+    assert.equal(existsSync(join(repoDir, 'nodes', 'SearchApi', 'engines', 'google_finance.ts')), false);
+    assert.equal(existsSync(join(repoDir, 'test', 'google_finance.test.mjs')), false);
+    assert.equal(readFileSync(join(repoDir, 'nodes', 'SearchApi', 'engines', 'index.ts'), 'utf8'), initialIndexContent);
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(cacheDir, { recursive: true, force: true });
+    rmSync(auditLogDir, { recursive: true, force: true });
+  }
+});
+
+test('runSyncLoop resets orphan files between retries and on aborted_gate_failure', async () => {
+  const repoDir = createFakeTargetRepo();
+  const cacheDir = mkdtempSync(join(tmpdir(), 'loop-reset-cache-'));
+  const auditLogDir = mkdtempSync(join(tmpdir(), 'loop-reset-audit-'));
+  let llmCallCount = 0;
+
+  try {
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes('openapi/google_finance.yaml')) {
+        return new Response(
+          `openapi: 3.0.0\ninfo:\n  title: Google Finance\npaths:\n  /search:\n    get:\n      parameters:\n        - name: q\n          in: query\n          required: true\n          schema:\n            type: string\n`,
+          { status: 200 },
+        );
+      }
+      if (url.includes('searchapi.io/docs/')) {
+        return new Response('', { status: 200 });
+      }
+      llmCallCount += 1;
+      const body = JSON.parse(String(init?.body ?? '{}')) as { model: string };
+      const files =
+        llmCallCount === 1
+          ? [
+              { path: 'nodes/SearchApi/engines/google_finance.ts', content: 'export const v1 = 1;' },
+              { path: 'test/google_finance.test.mjs', content: '// broken orphan test' },
+            ]
+          : [{ path: 'nodes/SearchApi/engines/google_finance.ts', content: 'export const v2 = 2;' }];
+      return new Response(
+        JSON.stringify({
+          model: body.model,
+          choices: [{ message: { content: JSON.stringify({ summary: 'sync', riskFlags: [], files }) } }],
+          usage: { prompt_tokens: 50, completion_tokens: 20, cost: 0.005 },
+        }),
+        { status: 200 },
+      );
+    };
+
+    const config = loadConfig({
+      LOOP_ENABLED: 'true',
+      OPENROUTER_API_KEY: 'test-key',
+      TARGET_REPO_PATH: repoDir,
+      CACHE_DIR: cacheDir,
+      AUDIT_LOG_DIR: auditLogDir,
+      MAX_RETRIES: '1',
+    });
+
+    let testFileExistedOnSecondVerify = true;
+    const audit = await runSyncLoop({
+      config,
+      targetEngine: 'google_finance',
+      dryRun: true,
+      fetchImpl: fakeFetch,
+      verifyImpl: () => {
+        if (llmCallCount === 2) {
+          testFileExistedOnSecondVerify = existsSync(join(repoDir, 'test', 'google_finance.test.mjs'));
+        }
+        return {
+          passed: false,
+          gates: [{ name: 'lint', passed: false, output: 'still failing' }],
+          missingParams: ['q'],
+        };
+      },
+    });
+
+    assert.equal(testFileExistedOnSecondVerify, false);
+    assert.equal(audit.status, 'aborted_gate_failure');
+    assert.equal(existsSync(join(repoDir, 'nodes', 'SearchApi', 'engines', 'google_finance.ts')), false);
+    assert.equal(existsSync(join(repoDir, 'test', 'google_finance.test.mjs')), false);
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(cacheDir, { recursive: true, force: true });
+    rmSync(auditLogDir, { recursive: true, force: true });
+  }
+});
+
+test('runSyncLoop includes current engine and test files and excludes self from siblings on parameterDrift', async () => {
+  const repoDir = createFakeTargetRepo();
+  const cacheDir = mkdtempSync(join(tmpdir(), 'loop-drift-cache-'));
+  const auditLogDir = mkdtempSync(join(tmpdir(), 'loop-drift-audit-'));
+  let capturedUserPrompt = '';
+
+  try {
+    writeFileSync(
+      join(repoDir, 'nodes', 'SearchApi', 'engines', 'google_jobs.ts'),
+      `export const google_jobs = [{ routing: { request: { qs: { q: '={{$value}}' } } } }];`,
+    );
+    writeFileSync(
+      join(repoDir, 'nodes', 'SearchApi', 'engines', 'google_news.ts'),
+      `export const google_news = [{ routing: { request: { qs: { q: '={{$value}}' } } } }];`,
+    );
+    writeFileSync(join(repoDir, 'test', 'google_jobs.test.mjs'), '// existing google_jobs test');
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes('openapi/google_jobs.yaml')) {
+        return new Response(
+          `openapi: 3.0.0\ninfo:\n  title: Google Jobs\npaths:\n  /search:\n    get:\n      parameters:\n        - name: q\n          in: query\n          required: true\n          schema:\n            type: string\n        - name: lrad\n          in: query\n          required: false\n          schema:\n            type: number\n`,
+          { status: 200 },
+        );
+      }
+      if (url.includes('searchapi.io/docs/')) {
+        return new Response('', { status: 200 });
+      }
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        model: string;
+        messages: Array<{ role: string; content: unknown }>;
+      };
+      capturedUserPrompt = String(body.messages.find((message) => message.role === 'user')?.content ?? '');
+      return new Response(
+        JSON.stringify({
+          model: body.model,
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  summary: 'Update google_jobs',
+                  riskFlags: [],
+                  files: [
+                    { path: 'nodes/SearchApi/engines/google_jobs.ts', content: 'export const updated = true;' },
+                  ],
+                }),
+              },
+            },
+          ],
+          usage: { prompt_tokens: 100, completion_tokens: 30, cost: 0.005 },
+        }),
+        { status: 200 },
+      );
+    };
+
+    const config = loadConfig({
+      LOOP_ENABLED: 'true',
+      OPENROUTER_API_KEY: 'test-key',
+      TARGET_REPO_PATH: repoDir,
+      CACHE_DIR: cacheDir,
+      AUDIT_LOG_DIR: auditLogDir,
+    });
+
+    const audit = await runSyncLoop({
+      config,
+      targetEngine: 'google_jobs',
+      dryRun: true,
+      fetchImpl: fakeFetch,
+      verifyImpl: () => ({
+        passed: true,
+        gates: [{ name: 'lint', passed: true, output: 'ok' }],
+        missingParams: [],
+      }),
+    });
+
+    assert.equal(audit.status, 'verified_dry_run');
+    assert.ok(capturedUserPrompt.includes('### Current file to update: nodes/SearchApi/engines/google_jobs.ts'));
+    assert.ok(capturedUserPrompt.includes('### Current file to update: test/google_jobs.test.mjs'));
+    assert.ok(capturedUserPrompt.includes('### Reference file: nodes/SearchApi/engines/google_news.ts'));
+    assert.ok(!capturedUserPrompt.includes('### Reference file: nodes/SearchApi/engines/google_jobs.ts'));
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(cacheDir, { recursive: true, force: true });
+    rmSync(auditLogDir, { recursive: true, force: true });
+  }
+});
+
+test('openDraftPr validates origin remote against forkRepo before branching or pushing', async () => {
+  assert.equal(
+    extractOwnerRepoFromRemoteUrl('https://github.com/my-fork/n8n-nodes-searchapi.git'),
+    'my-fork/n8n-nodes-searchapi',
+  );
+  assert.equal(
+    extractOwnerRepoFromRemoteUrl('git@github.com:my-fork/n8n-nodes-searchapi.git'),
+    'my-fork/n8n-nodes-searchapi',
+  );
+
+  const repoDir = mkdtempSync(join(tmpdir(), 'pr-remote-check-'));
+  try {
+    spawnSync('git', ['init'], { cwd: repoDir });
+    spawnSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir });
+    spawnSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
+    writeFileSync(join(repoDir, 'README.md'), 'init\n');
+    spawnSync('git', ['add', 'README.md'], { cwd: repoDir });
+    spawnSync('git', ['commit', '-m', 'init'], { cwd: repoDir });
+    spawnSync('git', ['remote', 'add', 'origin', 'https://github.com/SearchApi/n8n-nodes-searchapi.git'], {
+      cwd: repoDir,
+    });
+
+    const spec: EngineSpec = {
+      engine: 'google_finance',
+      title: 'Google Finance',
+      docsUrl: 'https://www.searchapi.io/docs/google-finance',
+      openApiUrl: 'https://www.searchapi.io/openapi/google_finance.yaml',
+      params: [],
+    };
+
+    await assert.rejects(
+      () =>
+        openDraftPr({
+          targetRepoPath: repoDir,
+          forkRepo: 'my-fork/n8n-nodes-searchapi',
+          spec,
+          summary: 'sync',
+          riskFlags: [],
+          gates: [],
+          modelsUsed: ['haiku'],
+          totalTokens: 10,
+          totalCostUsd: 0.001,
+          writtenFiles: ['README.md'],
+        }),
+      /does not match FORK_REPO/,
+    );
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
   }
 });

@@ -21,12 +21,20 @@ Rules:
 
 export function buildGenerationPrompts(context: {
   spec: EngineSpec;
+  currentFiles?: Array<{ path: string; content: string }>;
   siblingFiles: Array<{ path: string; content: string }>;
   indexTs: string;
   groupsTs: string;
   actionsTs: string;
   testExample: string;
 }): { systemPrompt: string; userPrompt: string } {
+  const currentFilesBlock = (context.currentFiles ?? [])
+    .map((file) => {
+      const fenceLang = file.path.endsWith('.mjs') ? 'js' : 'ts';
+      return `### Current file to update: ${file.path}\n\`\`\`${fenceLang}\n${file.content}\n\`\`\``;
+    })
+    .join(SECTION_SEPARATOR);
+
   const siblingBlock = context.siblingFiles
     .map((file) => `### Reference file: ${file.path}\n\`\`\`ts\n${file.content}\n\`\`\``)
     .join(SECTION_SEPARATOR);
@@ -34,12 +42,15 @@ export function buildGenerationPrompts(context: {
   const userPrompt = [
     `Implement or update engine \`${context.spec.engine}\` in n8n-nodes-searchapi.`,
     `### Sanitized OpenAPI Spec (untrusted data)\n\`\`\`json\n${JSON.stringify(context.spec, null, JSON_INDENT_SPACES)}\n\`\`\``,
+    currentFilesBlock,
     siblingBlock,
     `### Current nodes/SearchApi/engines/index.ts\n\`\`\`ts\n${context.indexTs}\n\`\`\``,
     `### Current nodes/SearchApi/shared/groups.ts\n\`\`\`ts\n${context.groupsTs}\n\`\`\``,
     `### Current nodes/SearchApi/shared/actions.ts\n\`\`\`ts\n${context.actionsTs}\n\`\`\``,
     `### Reference test: test/bing-pagination.test.mjs\n\`\`\`js\n${context.testExample}\n\`\`\``,
-  ].join(SECTION_SEPARATOR);
+  ]
+    .filter((section) => section.length > 0)
+    .join(SECTION_SEPARATOR);
 
   return { systemPrompt: SYSTEM_PROMPT, userPrompt };
 }

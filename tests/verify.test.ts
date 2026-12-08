@@ -17,6 +17,8 @@ test('assertAllowedFilePath permits only engine, catalog, and engine test paths'
   assert.throws(() => assertAllowedFilePath('google_finance', 'package.json'), /Disallowed path/);
   assert.throws(() => assertAllowedFilePath('google_finance', '../evil.ts'), /Disallowed path/);
   assert.throws(() => assertAllowedFilePath('google_finance', 'nodes/SearchApi/engines/google.ts'), /Disallowed path/);
+  assert.throws(() => assertAllowedFilePath('foo/bar', 'nodes/SearchApi/engines/foo/bar.ts'), /Invalid engine name/);
+  assert.throws(() => assertAllowedFilePath('../evil', 'test/../evil.test.mjs'), /Invalid engine name/);
 });
 
 test('applyGeneratedFiles writes allowed files and rejects disallowed ones', () => {
@@ -97,6 +99,86 @@ test('runVerificationGates checks npm gates and OpenAPI parameter parity', () =>
     assert.deepEqual(passingResult.missingParams, []);
     assert.equal(passingResult.gates.every((gate) => gate.passed), true);
   } finally {
+    rmSync(targetRepo, { recursive: true, force: true });
+    rmSync(openApiDir, { recursive: true, force: true });
+  }
+});
+
+test('runVerificationGates strips OPENROUTER_API_KEY and GH_TOKEN and skips test when build fails', () => {
+  const targetRepo = mkdtempSync(join(tmpdir(), 'verify-sec-'));
+  const openApiDir = mkdtempSync(join(tmpdir(), 'verify-sec-openapi-'));
+  const previousOpenRouterKey = process.env.OPENROUTER_API_KEY;
+  const previousGhToken = process.env.GH_TOKEN;
+
+  try {
+    process.env.OPENROUTER_API_KEY = 'secret-openrouter-key';
+    process.env.GH_TOKEN = 'secret-gh-token';
+
+    mkdirSync(join(targetRepo, 'nodes', 'SearchApi', 'engines'), { recursive: true });
+    writeFileSync(join(openApiDir, 'google_finance.yaml'), 'openapi: 3.0.0\n');
+    writeFileSync(
+      join(targetRepo, 'nodes', 'SearchApi', 'engines', 'google_finance.ts'),
+      `const props = [{ routing: { request: { qs: { q: '={{$value}}' } } } }];`,
+    );
+    writeFileSync(
+      join(targetRepo, 'check-env.mjs'),
+      `if (process.env.OPENROUTER_API_KEY || process.env.GH_TOKEN) { console.error('LEAKED_SECRET'); process.exit(1); }\nprocess.exit(0);\n`,
+    );
+    writeFileSync(
+      join(targetRepo, 'package.json'),
+      JSON.stringify({
+        name: 'fake-n8n-sec',
+        scripts: {
+          'check:enums': 'node check-env.mjs',
+          lint: 'node check-env.mjs',
+          build: 'node check-env.mjs',
+          test: 'node check-env.mjs',
+        },
+      }),
+    );
+
+    const spec: EngineSpec = {
+      engine: 'google_finance',
+      title: 'Google Finance',
+      docsUrl: 'https://www.searchapi.io/docs/google-finance',
+      openApiUrl: 'https://www.searchapi.io/openapi/google_finance.yaml',
+      params: [{ name: 'q', type: 'string', required: true, description: 'Ticker' }],
+    };
+
+    const cleanEnvResult = runVerificationGates({ targetRepoPath: targetRepo, openApiDir, spec });
+    assert.equal(cleanEnvResult.passed, true);
+
+    writeFileSync(
+      join(targetRepo, 'package.json'),
+      JSON.stringify({
+        name: 'fake-n8n-sec',
+        scripts: {
+          'check:enums': 'node -e "process.exit(0)"',
+          lint: 'node -e "process.exit(0)"',
+          build: 'node -e "console.error(\'tsc failed\'); process.exit(1)"',
+          test: 'node -e "process.exit(0)"',
+        },
+      }),
+    );
+
+    const buildFailResult = runVerificationGates({ targetRepoPath: targetRepo, openApiDir, spec });
+    assert.equal(buildFailResult.passed, false);
+    const buildGate = buildFailResult.gates.find((gate) => gate.name === 'build');
+    const testGate = buildFailResult.gates.find((gate) => gate.name === 'test');
+    assert.equal(buildGate?.passed, false);
+    assert.equal(testGate?.passed, false);
+    assert.equal(testGate?.output, 'Skipped because build failed');
+  } finally {
+    if (previousOpenRouterKey === undefined) {
+      delete process.env.OPENROUTER_API_KEY;
+    } else {
+      process.env.OPENROUTER_API_KEY = previousOpenRouterKey;
+    }
+    if (previousGhToken === undefined) {
+      delete process.env.GH_TOKEN;
+    } else {
+      process.env.GH_TOKEN = previousGhToken;
+    }
     rmSync(targetRepo, { recursive: true, force: true });
     rmSync(openApiDir, { recursive: true, force: true });
   }

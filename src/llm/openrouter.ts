@@ -12,6 +12,8 @@ const USER_ROLE = 'user';
 const TEXT_CONTENT_TYPE = 'text';
 const EPHEMERAL_CACHE_TYPE = 'ephemeral';
 const MAX_ERROR_BODY_LENGTH = 300;
+const MAX_COMPLETION_TOKENS = 8192;
+const REQUEST_TIMEOUT_MS = 60_000;
 const TRAILING_SLASH_PATTERN = /\/$/;
 const MARKDOWN_JSON_FENCE_PATTERN = /^```(?:json)?\s*([\s\S]*?)\s*```$/i;
 
@@ -87,6 +89,7 @@ export class OpenRouterClient {
 
     const response = await this.fetchImpl(`${this.baseUrl}${CHAT_COMPLETIONS_PATH}`, {
       method: HTTP_METHOD_POST,
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       headers: {
         Authorization: `Bearer ${this.apiKey}`,
         'Content-Type': CONTENT_TYPE_JSON,
@@ -96,6 +99,7 @@ export class OpenRouterClient {
       body: JSON.stringify({
         model: params.model,
         temperature: DETERMINISTIC_TEMPERATURE,
+        max_tokens: MAX_COMPLETION_TOKENS,
         response_format: { type: JSON_OBJECT_RESPONSE_FORMAT },
         usage: { include: true },
         messages: [
@@ -121,17 +125,33 @@ export class OpenRouterClient {
 
     const payload = (await response.json()) as OpenRouterApiResponse;
     const rawText = payload.choices?.[0]?.message?.content ?? '';
-    const parsed = JSON.parse(stripMarkdownCodeFence(rawText)) as GeneratedFileSet;
+    const parsed = JSON.parse(stripMarkdownCodeFence(rawText)) as Partial<GeneratedFileSet>;
 
-    if (!Array.isArray(parsed.files)) {
-      throw new Error('OpenRouter response JSON missing "files" array.');
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      !Array.isArray(parsed.files) ||
+      !parsed.files.every(
+        (file) =>
+          file !== null &&
+          typeof file === 'object' &&
+          typeof file.path === 'string' &&
+          typeof file.content === 'string',
+      )
+    ) {
+      throw new Error('OpenRouter response JSON must contain a "files" array of { path: string, content: string }.');
+    }
+
+    const costUsd = payload.usage?.cost;
+    if (typeof costUsd !== 'number' || !Number.isFinite(costUsd) || costUsd < 0) {
+      throw new Error('OpenRouter response missing valid finite non-negative usage.cost.');
     }
 
     const usage: LlmUsage = {
       promptTokens: payload.usage?.prompt_tokens ?? 0,
       completionTokens: payload.usage?.completion_tokens ?? 0,
       cachedTokens: payload.usage?.prompt_tokens_details?.cached_tokens ?? 0,
-      costUsd: payload.usage?.cost ?? 0,
+      costUsd,
     };
     this.spentUsd += usage.costUsd;
 

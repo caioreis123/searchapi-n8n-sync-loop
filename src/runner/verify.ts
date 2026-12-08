@@ -20,6 +20,8 @@ const GATE_BUILD = 'build';
 const GATE_TEST = 'test';
 const GATE_OPENAPI_PARITY = 'openapi-parity';
 const ALL_PARAMS_WIRED_MESSAGE = 'All OpenAPI query parameters are wired.';
+const SKIPPED_TEST_BUILD_FAILED_MESSAGE = 'Skipped because build failed';
+const SAFE_ENV_KEYS = ['PATH', 'HOME', 'TMPDIR', 'NODE_ENV'] as const;
 
 export interface GateResult {
   name: string;
@@ -33,6 +35,17 @@ export interface VerificationResult {
   missingParams: string[];
 }
 
+function buildSanitizedEnv(extraEnv: Record<string, string>): Record<string, string> {
+  const sanitizedEnv: Record<string, string> = {};
+  for (const key of SAFE_ENV_KEYS) {
+    const value = process.env[key];
+    if (value !== undefined) {
+      sanitizedEnv[key] = value;
+    }
+  }
+  return { ...sanitizedEnv, ...extraEnv };
+}
+
 function runCommandGate(
   name: string,
   command: string,
@@ -42,7 +55,7 @@ function runCommandGate(
 ): GateResult {
   const result = spawnSync(command, args, {
     cwd,
-    env: { ...process.env, ...extraEnv },
+    env: buildSanitizedEnv(extraEnv),
     encoding: UTF8_ENCODING,
     timeout: GATE_TIMEOUT_MS,
   });
@@ -63,18 +76,24 @@ export function runVerificationGates(options: {
       copyFileSync(sourceYamlPath, join(isolatedOpenApiDir, `${options.spec.engine}${YAML_EXTENSION}`));
     }
 
-    const gates: GateResult[] = [
-      runCommandGate(
-        GATE_CHECK_ENUMS,
-        NPM_COMMAND,
-        ['run', GATE_CHECK_ENUMS, '--', '--strict'],
-        options.targetRepoPath,
-        { OPENAPI_DIR: isolatedOpenApiDir },
-      ),
-      runCommandGate(GATE_LINT, NPM_COMMAND, ['run', GATE_LINT], options.targetRepoPath),
-      runCommandGate(GATE_BUILD, NPM_COMMAND, ['run', GATE_BUILD], options.targetRepoPath),
-      runCommandGate(GATE_TEST, NPM_COMMAND, [GATE_TEST], options.targetRepoPath),
-    ];
+    const checkEnumsGate = runCommandGate(
+      GATE_CHECK_ENUMS,
+      NPM_COMMAND,
+      ['run', GATE_CHECK_ENUMS, '--', '--strict'],
+      options.targetRepoPath,
+      { OPENAPI_DIR: isolatedOpenApiDir },
+    );
+    const lintGate = runCommandGate(GATE_LINT, NPM_COMMAND, ['run', GATE_LINT], options.targetRepoPath);
+    const buildGate = runCommandGate(GATE_BUILD, NPM_COMMAND, ['run', GATE_BUILD], options.targetRepoPath);
+    const testGate: GateResult = buildGate.passed
+      ? runCommandGate(GATE_TEST, NPM_COMMAND, [GATE_TEST], options.targetRepoPath)
+      : {
+          name: GATE_TEST,
+          passed: false,
+          output: SKIPPED_TEST_BUILD_FAILED_MESSAGE,
+        };
+
+    const gates: GateResult[] = [checkEnumsGate, lintGate, buildGate, testGate];
 
     const relativeEnginePath = `${NODES_DIR_NAME}/${SEARCH_API_DIR_NAME}/${ENGINES_DIR_NAME}/${options.spec.engine}${TYPESCRIPT_EXTENSION}`;
     const engineFilePath = join(

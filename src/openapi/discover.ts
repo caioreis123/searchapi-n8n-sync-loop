@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { EngineSpec, extractOpenApiSlugsFromHtml, parseOpenApiSpec } from './parse.js';
+import { assertValidEngineName, EngineSpec, extractOpenApiSlugsFromHtml, parseOpenApiSpec } from './parse.js';
 
 const DOCS_BASE_URL = 'https://www.searchapi.io/docs';
 const DOCS_INDEX_URL = `${DOCS_BASE_URL}/google`;
@@ -84,6 +84,7 @@ export async function fetchOpenApiSpecs(options: {
 
   const specs: EngineSpec[] = [];
   for (const engine of candidateEngines) {
+    assertValidEngineName(engine);
     const yamlPath = join(openApiDir, `${engine}.yaml`);
     const etagPath = join(openApiDir, `${engine}.etag`);
     const headers: Record<string, string> = {};

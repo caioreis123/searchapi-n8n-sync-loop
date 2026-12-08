@@ -188,3 +188,101 @@ test('buildGenerationPrompts and buildRepairPrompt format context and truncate l
   assert.ok(repairPrompt.includes('Verification Gate Failures From Previous Attempt'));
   assert.ok(!repairPrompt.includes('x'.repeat(4001)));
 });
+
+test('OpenRouterClient sends max_tokens and timeout signal, and validates usage.cost and file item shape', async () => {
+  let capturedBody: { max_tokens?: number } = {};
+  let capturedSignal: AbortSignal | undefined;
+
+  const client = new OpenRouterClient({
+    apiKey: TEST_API_KEY,
+    baseUrl: TEST_BASE_URL,
+    maxCostUsd: TEST_MAX_COST_USD,
+    fetchImpl: async (_input, init) => {
+      capturedBody = JSON.parse(String(init?.body ?? '{}')) as { max_tokens?: number };
+      capturedSignal = init?.signal ?? undefined;
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({ summary: 'ok', riskFlags: [], files: [] }) } }],
+          usage: { prompt_tokens: 10, completion_tokens: 5, cost: 0.002 },
+        }),
+        { status: HTTP_STATUS_OK },
+      );
+    },
+  });
+
+  await client.generateFiles({ model: TEST_MODEL_HAIKU, systemPrompt: 'sys', userPrompt: 'usr' });
+  assert.equal(capturedBody.max_tokens, 8192);
+  assert.ok(capturedSignal instanceof AbortSignal);
+
+  const missingCostClient = new OpenRouterClient({
+    apiKey: TEST_API_KEY,
+    baseUrl: TEST_BASE_URL,
+    maxCostUsd: TEST_MAX_COST_USD,
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({ summary: 'ok', riskFlags: [], files: [] }) } }],
+          usage: { prompt_tokens: 10, completion_tokens: 5 },
+        }),
+        { status: HTTP_STATUS_OK },
+      ),
+  });
+  await assert.rejects(
+    () => missingCostClient.generateFiles({ model: TEST_MODEL_HAIKU, systemPrompt: 'sys', userPrompt: 'usr' }),
+    /usage\.cost/,
+  );
+
+  const invalidFileShapeClient = new OpenRouterClient({
+    apiKey: TEST_API_KEY,
+    baseUrl: TEST_BASE_URL,
+    maxCostUsd: TEST_MAX_COST_USD,
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  summary: 'ok',
+                  riskFlags: [],
+                  files: [{ path: 'nodes/SearchApi/engines/google.ts' }],
+                }),
+              },
+            },
+          ],
+          usage: { prompt_tokens: 10, completion_tokens: 5, cost: 0.001 },
+        }),
+        { status: HTTP_STATUS_OK },
+      ),
+  });
+  await assert.rejects(
+    () => invalidFileShapeClient.generateFiles({ model: TEST_MODEL_HAIKU, systemPrompt: 'sys', userPrompt: 'usr' }),
+    /files/,
+  );
+});
+
+test('buildGenerationPrompts includes currentFiles block when updating an existing engine', () => {
+  const spec: EngineSpec = {
+    engine: 'google_jobs',
+    title: 'Google Jobs API',
+    docsUrl: 'https://www.searchapi.io/docs/google-jobs',
+    openApiUrl: 'https://www.searchapi.io/openapi/google_jobs.yaml',
+    params: [{ name: 'q', type: 'string', required: true, description: 'Query' }],
+  };
+  const prompts = buildGenerationPrompts({
+    spec,
+    currentFiles: [
+      { path: 'nodes/SearchApi/engines/google_jobs.ts', content: 'export const google_jobs = [];' },
+      { path: 'test/google_jobs.test.mjs', content: '// existing test' },
+    ],
+    siblingFiles: [{ path: 'nodes/SearchApi/engines/google_news.ts', content: 'export const google_news = [];' }],
+    indexTs: '',
+    groupsTs: '',
+    actionsTs: '',
+    testExample: '',
+  });
+
+  assert.ok(prompts.userPrompt.includes('### Current file to update: nodes/SearchApi/engines/google_jobs.ts'));
+  assert.ok(prompts.userPrompt.includes('### Current file to update: test/google_jobs.test.mjs'));
+  assert.ok(prompts.userPrompt.includes('### Reference file: nodes/SearchApi/engines/google_news.ts'));
+});

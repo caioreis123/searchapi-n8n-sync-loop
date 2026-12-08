@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadConfig, assertLoopEnabled, assertWithinBudget } from '../src/config.js';
+import { parseCliArgs } from '../src/cli.js';
 
 test('loadConfig defaults loopEnabled to false and sets safe defaults', () => {
   const config = loadConfig({});
@@ -9,6 +10,16 @@ test('loadConfig defaults loopEnabled to false and sets safe defaults', () => {
   assert.equal(config.escalationModel, 'anthropic/claude-sonnet-4.5');
   assert.equal(config.maxCostUsd, 0.5);
   assert.equal(config.maxRetries, 2);
+});
+
+test('loadConfig accepts MAX_COST_USD=0 and rejects invalid or negative MAX_COST_USD', () => {
+  const zeroCapConfig = loadConfig({ MAX_COST_USD: '0' });
+  assert.equal(zeroCapConfig.maxCostUsd, 0);
+  assert.throws(() => assertWithinBudget(0, zeroCapConfig.maxCostUsd), /Budget cap exceeded/);
+
+  assert.throws(() => loadConfig({ MAX_COST_USD: '-0.1' }), /Invalid MAX_COST_USD/);
+  assert.throws(() => loadConfig({ MAX_COST_USD: 'not-a-number' }), /Invalid MAX_COST_USD/);
+  assert.throws(() => loadConfig({ MAX_COST_USD: 'Infinity' }), /Invalid MAX_COST_USD/);
 });
 
 test('assertLoopEnabled throws when LOOP_ENABLED is not true', () => {
@@ -23,4 +34,23 @@ test('assertWithinBudget throws when spentUsd meets or exceeds maxCostUsd', () =
   assert.doesNotThrow(() => assertWithinBudget(0.12, 0.5));
   assert.throws(() => assertWithinBudget(0.5, 0.5), /Budget cap exceeded/);
   assert.throws(() => assertWithinBudget(0.75, 0.5), /Budget cap exceeded/);
+});
+
+test('parseCliArgs supports --engine and --engine= and rejects missing or invalid values', () => {
+  assert.deepEqual(parseCliArgs(['node', 'cli.ts', 'detect', '--engine', 'google_finance']), {
+    command: 'detect',
+    targetEngine: 'google_finance',
+    dryRun: false,
+  });
+  assert.deepEqual(parseCliArgs(['node', 'cli.ts', 'run', '--engine=google_jobs', '--dry-run']), {
+    command: 'run',
+    targetEngine: 'google_jobs',
+    dryRun: true,
+  });
+
+  assert.throws(() => parseCliArgs(['node', 'cli.ts', 'run', '--engine']), /--engine requires a value/);
+  assert.throws(() => parseCliArgs(['node', 'cli.ts', 'run', '--engine', '--dry-run']), /--engine requires a value/);
+  assert.throws(() => parseCliArgs(['node', 'cli.ts', 'run', '--engine=']), /--engine= requires a non-empty value/);
+  assert.throws(() => parseCliArgs(['node', 'cli.ts', 'run', '--engine', '../evil']), /Invalid engine name/);
+  assert.throws(() => parseCliArgs(['node', 'cli.ts', 'run', '--engine=Google-Jobs']), /Invalid engine name/);
 });

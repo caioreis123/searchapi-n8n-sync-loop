@@ -10,6 +10,15 @@ const BOT_GIT_EMAIL = 'sync-loop@users.noreply.github.com';
 const BRANCH_PREFIX = 'loop/sync-';
 const UTF8_ENCODING = 'utf8';
 const USD_PRECISION = 4;
+const DETACHED_HEAD_REF = 'HEAD';
+const TRAILING_GIT_SUFFIX_PATTERN = /(?:\.git|\/)+$/i;
+const GITHUB_OWNER_REPO_PATTERN = /github\.com[:/]([^/]+\/[^/]+)$/i;
+
+export function extractOwnerRepoFromRemoteUrl(remoteUrl: string): string | null {
+  const cleanedUrl = remoteUrl.trim().replace(TRAILING_GIT_SUFFIX_PATTERN, '');
+  const match = GITHUB_OWNER_REPO_PATTERN.exec(cleanedUrl);
+  return match?.[1] ?? null;
+}
 
 function runOrThrow(command: string, args: string[], cwd: string): string {
   const result = spawnSync(command, args, { cwd, encoding: UTF8_ENCODING });
@@ -71,38 +80,59 @@ export async function openDraftPr(options: {
     throw new Error('FORK_REPO is required to open a Draft PR (never push directly to upstream).');
   }
 
+  const originUrl = runOrThrow(GIT_COMMAND, ['remote', 'get-url', ORIGIN_REMOTE], options.targetRepoPath);
+  const resolvedForkRepo = extractOwnerRepoFromRemoteUrl(originUrl);
+  if (!resolvedForkRepo || resolvedForkRepo.toLowerCase() !== options.forkRepo.toLowerCase()) {
+    throw new Error(
+      `Remote "${ORIGIN_REMOTE}" (${originUrl}) does not match FORK_REPO "${options.forkRepo}".`,
+    );
+  }
+
+  const currentBranch = runOrThrow(GIT_COMMAND, ['rev-parse', '--abbrev-ref', DETACHED_HEAD_REF], options.targetRepoPath);
+  const previousRef =
+    currentBranch === DETACHED_HEAD_REF
+      ? runOrThrow(GIT_COMMAND, ['rev-parse', DETACHED_HEAD_REF], options.targetRepoPath)
+      : currentBranch;
+
   const branchName = `${BRANCH_PREFIX}${options.spec.engine}-${Date.now()}`;
   runOrThrow(GIT_COMMAND, ['checkout', '-b', branchName], options.targetRepoPath);
-  runOrThrow(GIT_COMMAND, ['add', ...options.writtenFiles], options.targetRepoPath);
-  runOrThrow(
-    GIT_COMMAND,
-    [
-      '-c',
-      `user.name=${BOT_GIT_NAME}`,
-      '-c',
-      `user.email=${BOT_GIT_EMAIL}`,
-      'commit',
-      '-m',
-      `feat(engines): sync ${options.spec.engine} from OpenAPI spec`,
-    ],
-    options.targetRepoPath,
-  );
-  runOrThrow(GIT_COMMAND, ['push', '-u', ORIGIN_REMOTE, branchName], options.targetRepoPath);
+  try {
+    runOrThrow(GIT_COMMAND, ['add', ...options.writtenFiles], options.targetRepoPath);
+    runOrThrow(
+      GIT_COMMAND,
+      [
+        '-c',
+        `user.name=${BOT_GIT_NAME}`,
+        '-c',
+        `user.email=${BOT_GIT_EMAIL}`,
+        'commit',
+        '-m',
+        `feat(engines): sync ${options.spec.engine} from OpenAPI spec`,
+      ],
+      options.targetRepoPath,
+    );
+    runOrThrow(GIT_COMMAND, ['push', '-u', ORIGIN_REMOTE, branchName], options.targetRepoPath);
 
-  const prBody = buildPrBody(options);
-  return runOrThrow(
-    GH_COMMAND,
-    [
-      'pr',
-      'create',
-      '--repo',
-      options.forkRepo,
-      '--draft',
-      '--title',
-      `feat(engines): sync ${options.spec.engine}`,
-      '--body',
-      prBody,
-    ],
-    options.targetRepoPath,
-  );
+    const prBody = buildPrBody(options);
+    return runOrThrow(
+      GH_COMMAND,
+      [
+        'pr',
+        'create',
+        '--repo',
+        options.forkRepo,
+        '--draft',
+        '--title',
+        `feat(engines): sync ${options.spec.engine}`,
+        '--body',
+        prBody,
+      ],
+      options.targetRepoPath,
+    );
+  } catch (error) {
+    spawnSync(GIT_COMMAND, ['reset', 'HEAD'], { cwd: options.targetRepoPath, encoding: UTF8_ENCODING });
+    spawnSync(GIT_COMMAND, ['checkout', previousRef], { cwd: options.targetRepoPath, encoding: UTF8_ENCODING });
+    spawnSync(GIT_COMMAND, ['branch', '-D', branchName], { cwd: options.targetRepoPath, encoding: UTF8_ENCODING });
+    throw error;
+  }
 }

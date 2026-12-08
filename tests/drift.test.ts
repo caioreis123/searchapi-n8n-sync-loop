@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { inspectTargetRepo } from '../src/detector/inspect-repo.js';
+import { inspectTargetRepo, extractQueryParamsFromEngineSource } from '../src/detector/inspect-repo.js';
 import { detectDrift } from '../src/detector/drift.js';
 import type { EngineSpec } from '../src/openapi/parse.js';
 
@@ -69,4 +69,28 @@ test('detectDrift finds missing engines and missing parameters while ignoring ze
   assert.deepEqual(report.parameterDrift, [
     { engine: 'google_jobs', missingParams: ['lrad'], extraParams: ['legacy_param'] },
   ]);
+});
+
+test('extractQueryParamsFromEngineSource ignores ternary expressions and string colons inside qs values', () => {
+  const sourceCode = `
+    const properties = [
+      {
+        name: 'q',
+        routing: {
+          request: {
+            qs: {
+              engine: 'google_jobs',
+              api_key: '={{$credentials.apiKey}}',
+              q: '={{ $value ? $value : "" }}',
+              time_period: '={{ $value ? "hour:1" : "day:1" }}',
+              'lrad': '={{$value}}',
+              // fake_comment_param: 'ignored'
+            },
+          },
+        },
+      },
+    ];
+  `;
+  const extracted = extractQueryParamsFromEngineSource(sourceCode);
+  assert.deepEqual(extracted, ['lrad', 'q', 'time_period']);
 });

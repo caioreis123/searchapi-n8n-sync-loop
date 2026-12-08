@@ -1,5 +1,8 @@
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { loadConfig } from './config.js';
 import { fetchOpenApiSpecs } from './openapi/discover.js';
+import { assertValidEngineName } from './openapi/parse.js';
 import { inspectTargetRepo } from './detector/inspect-repo.js';
 import { detectDrift } from './detector/drift.js';
 import { runSyncLoop } from './runner/loop.js';
@@ -9,18 +12,53 @@ const COMMAND_DETECT = 'detect';
 const COMMAND_RUN = 'run';
 const COMMAND_EVAL = 'eval';
 const FLAG_ENGINE = '--engine';
+const FLAG_ENGINE_EQUALS = '--engine=';
 const FLAG_DRY_RUN = '--dry-run';
 const FLAG_PREFIX = '--';
 const JSON_INDENT_SPACES = 2;
 const EXIT_CODE_FAILURE = 1;
 const STATUS_ABORTED_GATE_FAILURE = 'aborted_gate_failure';
+const STATUS_ABORTED_BUDGET_EXCEEDED = 'aborted_budget_exceeded';
+
+export function parseCliArgs(argv: string[]): {
+  command: string | undefined;
+  targetEngine: string | undefined;
+  dryRun: boolean;
+} {
+  const command = argv[2];
+  let targetEngine: string | undefined;
+  let dryRun = false;
+
+  const optionArgs = argv.slice(3);
+  for (let index = 0; index < optionArgs.length; index += 1) {
+    const arg = optionArgs[index]!;
+    if (arg === FLAG_DRY_RUN) {
+      dryRun = true;
+      continue;
+    }
+    if (arg === FLAG_ENGINE) {
+      const nextArg = optionArgs[index + 1];
+      if (!nextArg || nextArg.startsWith(FLAG_PREFIX)) {
+        throw new Error('Flag --engine requires a value (e.g., --engine google_finance).');
+      }
+      targetEngine = assertValidEngineName(nextArg);
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith(FLAG_ENGINE_EQUALS)) {
+      const rawValue = arg.slice(FLAG_ENGINE_EQUALS.length);
+      if (!rawValue) {
+        throw new Error('Flag --engine= requires a non-empty value.');
+      }
+      targetEngine = assertValidEngineName(rawValue);
+    }
+  }
+
+  return { command, targetEngine, dryRun };
+}
 
 async function main(): Promise<void> {
-  const command = process.argv[2];
-  const engineFlagIndex = process.argv.indexOf(FLAG_ENGINE);
-  const rawEngineArg = engineFlagIndex !== -1 ? process.argv[engineFlagIndex + 1] : undefined;
-  const targetEngine = rawEngineArg && !rawEngineArg.startsWith(FLAG_PREFIX) ? rawEngineArg : undefined;
-  const dryRun = process.argv.includes(FLAG_DRY_RUN);
+  const { command, targetEngine, dryRun } = parseCliArgs(process.argv);
   const config = loadConfig();
 
   if (command === COMMAND_DETECT) {
@@ -37,7 +75,7 @@ async function main(): Promise<void> {
   if (command === COMMAND_RUN) {
     const audit = await runSyncLoop({ config, targetEngine, dryRun });
     console.log(JSON.stringify(audit, null, JSON_INDENT_SPACES));
-    if (audit.status === STATUS_ABORTED_GATE_FAILURE) {
+    if (audit.status === STATUS_ABORTED_GATE_FAILURE || audit.status === STATUS_ABORTED_BUDGET_EXCEEDED) {
       process.exitCode = EXIT_CODE_FAILURE;
     }
     return;
@@ -53,7 +91,9 @@ async function main(): Promise<void> {
   process.exitCode = EXIT_CODE_FAILURE;
 }
 
-main().catch((error) => {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = EXIT_CODE_FAILURE;
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main().catch((error) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = EXIT_CODE_FAILURE;
+  });
+}
