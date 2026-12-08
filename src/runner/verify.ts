@@ -1,0 +1,123 @@
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { EngineSpec } from '../openapi/parse.js';
+import { extractQueryParamsFromEngineSource } from '../detector/inspect-repo.js';
+
+const NPM_COMMAND = 'npm';
+const GATE_TIMEOUT_MS = 120_000;
+const UTF8_ENCODING = 'utf8';
+const TEMP_OPENAPI_PREFIX = 'openapi-';
+const YAML_EXTENSION = '.yaml';
+const TYPESCRIPT_EXTENSION = '.ts';
+const NODES_DIR_NAME = 'nodes';
+const SEARCH_API_DIR_NAME = 'SearchApi';
+const ENGINES_DIR_NAME = 'engines';
+const GATE_CHECK_ENUMS = 'check:enums';
+const GATE_LINT = 'lint';
+const GATE_BUILD = 'build';
+const GATE_TEST = 'test';
+const GATE_OPENAPI_PARITY = 'openapi-parity';
+const ALL_PARAMS_WIRED_MESSAGE = 'All OpenAPI query parameters are wired.';
+
+export interface GateResult {
+  name: string;
+  passed: boolean;
+  output: string;
+}
+
+export interface VerificationResult {
+  passed: boolean;
+  gates: GateResult[];
+  missingParams: string[];
+}
+
+function runCommandGate(
+  name: string,
+  command: string,
+  args: string[],
+  cwd: string,
+  extraEnv: Record<string, string> = {},
+): GateResult {
+  const result = spawnSync(command, args, {
+    cwd,
+    env: { ...process.env, ...extraEnv },
+    encoding: UTF8_ENCODING,
+    timeout: GATE_TIMEOUT_MS,
+  });
+  const combinedOutput = `${result.stdout ?? ''}\n${result.stderr ?? ''}`.trim();
+  const output = combinedOutput || result.error?.message || '';
+  return { name, passed: result.status === 0, output };
+}
+
+export function runVerificationGates(options: {
+  targetRepoPath: string;
+  openApiDir: string;
+  spec: EngineSpec;
+}): VerificationResult {
+  const isolatedOpenApiDir = mkdtempSync(join(tmpdir(), `${TEMP_OPENAPI_PREFIX}${options.spec.engine}-`));
+  try {
+    const sourceYamlPath = join(options.openApiDir, `${options.spec.engine}${YAML_EXTENSION}`);
+    if (existsSync(sourceYamlPath)) {
+      copyFileSync(sourceYamlPath, join(isolatedOpenApiDir, `${options.spec.engine}${YAML_EXTENSION}`));
+    }
+
+    const gates: GateResult[] = [
+      runCommandGate(
+        GATE_CHECK_ENUMS,
+        NPM_COMMAND,
+        ['run', GATE_CHECK_ENUMS, '--', '--strict'],
+        options.targetRepoPath,
+        { OPENAPI_DIR: isolatedOpenApiDir },
+      ),
+      runCommandGate(GATE_LINT, NPM_COMMAND, ['run', GATE_LINT], options.targetRepoPath),
+      runCommandGate(GATE_BUILD, NPM_COMMAND, ['run', GATE_BUILD], options.targetRepoPath),
+      runCommandGate(GATE_TEST, NPM_COMMAND, [GATE_TEST], options.targetRepoPath),
+    ];
+
+    const relativeEnginePath = `${NODES_DIR_NAME}/${SEARCH_API_DIR_NAME}/${ENGINES_DIR_NAME}/${options.spec.engine}${TYPESCRIPT_EXTENSION}`;
+    const engineFilePath = join(
+      options.targetRepoPath,
+      NODES_DIR_NAME,
+      SEARCH_API_DIR_NAME,
+      ENGINES_DIR_NAME,
+      `${options.spec.engine}${TYPESCRIPT_EXTENSION}`,
+    );
+    if (!existsSync(engineFilePath)) {
+      gates.push({
+        name: GATE_OPENAPI_PARITY,
+        passed: false,
+        output: `Missing engine file: ${relativeEnginePath}`,
+      });
+      return {
+        passed: false,
+        gates,
+        missingParams: options.spec.params.map((param) => param.name),
+      };
+    }
+
+    const engineSource = readFileSync(engineFilePath, UTF8_ENCODING);
+    const wiredParams = new Set(extractQueryParamsFromEngineSource(engineSource));
+    const missingParams = options.spec.params
+      .map((param) => param.name)
+      .filter((paramName) => !wiredParams.has(paramName));
+
+    gates.push({
+      name: GATE_OPENAPI_PARITY,
+      passed: missingParams.length === 0,
+      output:
+        missingParams.length === 0
+          ? ALL_PARAMS_WIRED_MESSAGE
+          : `Missing params: ${missingParams.join(', ')}`,
+    });
+
+    return {
+      passed: gates.every((gate) => gate.passed),
+      gates,
+      missingParams,
+    };
+  } finally {
+    rmSync(isolatedOpenApiDir, { recursive: true, force: true });
+  }
+}
