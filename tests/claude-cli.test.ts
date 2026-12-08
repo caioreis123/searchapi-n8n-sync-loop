@@ -4,6 +4,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ClaudeCliClient, normalizeClaudeModel, type ClaudeCliExecFn } from '../src/llm/claude-cli.js';
+import { ENGINE_SYNC_PATCH_SCHEMA } from '../src/llm/schema.js';
 import { loadConfig } from '../src/config.js';
 import { runSyncLoop } from '../src/runner/loop.js';
 
@@ -77,6 +78,8 @@ test('ClaudeCliClient invokes claude -p with isolation flags, stdin prompt, and 
     '-p',
     '--output-format',
     'json',
+    '--json-schema',
+    JSON.stringify(ENGINE_SYNC_PATCH_SCHEMA),
     '--no-session-persistence',
     '--disable-slash-commands',
     '--strict-mcp-config',
@@ -326,4 +329,49 @@ test('ClaudeCliClient prepends sharedContextPrompt before userPrompt in stdin', 
   });
 
   assert.equal(capturedInput, 'shared-prefix\n\ntarget-user');
+});
+
+test('ClaudeCliClient reads structured_output compact payload with catalog and engineFile/testFile', async () => {
+  const client = new ClaudeCliClient({
+    maxCostUsd: TEST_MAX_COST_USD,
+    execImpl: () => ({
+      status: 0,
+      stderr: '',
+      stdout: JSON.stringify({
+        is_error: false,
+        structured_output: {
+          summary: 'Add google_finance',
+          riskFlags: ['currency'],
+          catalog: {
+            groupValue: 'googleSearch',
+            groupName: 'Google',
+            action: 'Search Google Finance',
+            description: 'Get stock quotes',
+          },
+          engineFile: 'export const google_finance = [];',
+          testFile: 'import test from "node:test";',
+        },
+        result: '',
+        total_cost_usd: 0.008,
+        usage: { input_tokens: 120, output_tokens: 60 },
+      }),
+    }),
+  });
+
+  const response = await client.generateFiles({
+    model: 'haiku',
+    engine: 'google_finance',
+    systemPrompt: 'sys',
+    userPrompt: 'usr',
+  });
+
+  assert.equal(response.parsed.summary, 'Add google_finance');
+  assert.deepEqual(response.parsed.riskFlags, ['currency']);
+  assert.equal(response.parsed.catalog?.action, 'Search Google Finance');
+  assert.equal(response.parsed.engineFile, 'export const google_finance = [];');
+  assert.equal(response.parsed.testFile, 'import test from "node:test";');
+  assert.deepEqual(response.parsed.files, [
+    { path: 'nodes/SearchApi/engines/google_finance.ts', content: 'export const google_finance = [];' },
+    { path: 'test/google_finance.test.mjs', content: 'import test from "node:test";' },
+  ]);
 });

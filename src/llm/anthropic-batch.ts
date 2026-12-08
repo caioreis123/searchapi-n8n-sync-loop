@@ -1,4 +1,5 @@
 import { assertWithinBudget, DEFAULT_ANTHROPIC_BASE_URL } from '../config.js';
+import { ENGINE_SYNC_PATCH_SCHEMA, normalizeGeneratedPayload } from './schema.js';
 import {
   parseGeneratedFileSet,
   type GeneratedFileSet,
@@ -12,6 +13,11 @@ const CONTENT_TYPE_JSON = 'application/json';
 const ANTHROPIC_API_VERSION = '2023-06-01';
 const USER_ROLE = 'user';
 const TEXT_CONTENT_TYPE = 'text';
+const TOOL_USE_CONTENT_TYPE = 'tool_use';
+const TOOL_CHOICE_TYPE_TOOL = 'tool';
+const EMIT_ENGINE_PATCH_TOOL_NAME = 'emit_engine_patch';
+const EMIT_ENGINE_PATCH_TOOL_DESCRIPTION =
+  'Emit the engine TypeScript file, unit test, and optional catalog metadata.';
 const EPHEMERAL_CACHE_TYPE = 'ephemeral';
 const DETERMINISTIC_TEMPERATURE = 0;
 const MAX_COMPLETION_TOKENS = 8192;
@@ -104,7 +110,7 @@ interface AnthropicBatchResultLine {
     type?: string;
     message?: {
       model?: string;
-      content?: Array<{ type?: string; text?: string }>;
+      content?: Array<{ type?: string; text?: string; name?: string; input?: unknown }>;
       usage?: AnthropicBatchUsage;
     };
     error?: {
@@ -256,6 +262,14 @@ export class AnthropicBatchClient {
             max_tokens: MAX_COMPLETION_TOKENS,
             temperature: DETERMINISTIC_TEMPERATURE,
             system: buildSystemBlocks(item.systemPrompt, item.sharedContextPrompt),
+            tools: [
+              {
+                name: EMIT_ENGINE_PATCH_TOOL_NAME,
+                description: EMIT_ENGINE_PATCH_TOOL_DESCRIPTION,
+                input_schema: ENGINE_SYNC_PATCH_SCHEMA,
+              },
+            ],
+            tool_choice: { type: TOOL_CHOICE_TYPE_TOOL, name: EMIT_ENGINE_PATCH_TOOL_NAME },
             messages: [{ role: USER_ROLE, content: item.userPrompt }],
           },
         })),
@@ -354,13 +368,23 @@ export class AnthropicBatchClient {
         const usage = computeAnthropicBatchUsage(model, message.usage);
         this.spentUsd += usage.costUsd;
 
-        const rawText = (message.content ?? [])
-          .filter((block) => block.type === TEXT_CONTENT_TYPE && typeof block.text === 'string')
-          .map((block) => block.text ?? '')
-          .join('');
+        const contentBlocks = message.content ?? [];
+        const toolUseBlock = contentBlocks.find(
+          (block) =>
+            block.type === TOOL_USE_CONTENT_TYPE && block.name === EMIT_ENGINE_PATCH_TOOL_NAME,
+        );
 
         try {
-          const parsed = parseGeneratedFileSet(rawText, ANTHROPIC_BATCH_PROVIDER_LABEL);
+          const parsed =
+            toolUseBlock && toolUseBlock.input !== undefined
+              ? normalizeGeneratedPayload(toolUseBlock.input)
+              : parseGeneratedFileSet(
+                  contentBlocks
+                    .filter((block) => block.type === TEXT_CONTENT_TYPE && typeof block.text === 'string')
+                    .map((block) => block.text ?? '')
+                    .join(''),
+                  ANTHROPIC_BATCH_PROVIDER_LABEL,
+                );
           results.set(customId, {
             customId,
             succeeded: true,

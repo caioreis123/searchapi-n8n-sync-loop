@@ -14,8 +14,9 @@ import { OpenRouterClient } from '../llm/openrouter.js';
 import { ClaudeCliClient } from '../llm/claude-cli.js';
 import type { LlmClient } from '../llm/types.js';
 import { buildGenerationPrompts, buildRepairPrompt, type GenerationPrompts } from '../llm/prompt.js';
+import { resolveGeneratedFiles } from '../llm/schema.js';
 import type { EngineSpec } from '../openapi/parse.js';
-import { applyGeneratedFiles, getAllowedFilePaths } from './apply.js';
+import { applyGeneratedFiles, getAllowedFilePaths, patchCatalogFiles } from './apply.js';
 import {
   computeBaselineCostUsd,
   emitCostAlert,
@@ -256,6 +257,7 @@ export async function runSyncLoop(options: {
 
       const response = await client.generateFiles({
         model,
+        engine: selectedEngineName,
         systemPrompt: basePrompts.systemPrompt,
         sharedContextPrompt: basePrompts.sharedContextPrompt,
         userPrompt: currentUserPrompt,
@@ -270,11 +272,16 @@ export async function runSyncLoop(options: {
       if (attempt > 0) {
         restoreSnapshot(options.config.targetRepoPath, initialSnapshot);
       }
+      const filesToApply = resolveGeneratedFiles(response.parsed, selectedEngineName);
       const writtenThisAttempt = applyGeneratedFiles(
         options.config.targetRepoPath,
         selectedEngineName,
-        response.parsed.files,
+        filesToApply,
       );
+      const catalogPatchedPaths = response.parsed.catalog
+        ? patchCatalogFiles(options.config.targetRepoPath, selectedEngineName, response.parsed.catalog)
+        : [];
+      const allWrittenFiles = [...new Set([...writtenThisAttempt, ...catalogPatchedPaths])];
 
       const verification = verifyFn({
         targetRepoPath: options.config.targetRepoPath,
@@ -296,7 +303,7 @@ export async function runSyncLoop(options: {
             modelsUsed,
             totalTokens,
             totalCostUsd: client.totalSpentUsd,
-            writtenFiles: writtenThisAttempt,
+            writtenFiles: allWrittenFiles,
           });
         }
 
@@ -318,7 +325,7 @@ export async function runSyncLoop(options: {
 
       currentUserPrompt = buildRepairPrompt(
         basePrompts.userPrompt,
-        response.parsed.files,
+        filesToApply,
         formatGateFailures(verification.gates),
       );
     }

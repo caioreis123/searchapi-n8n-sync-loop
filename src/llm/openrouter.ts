@@ -1,4 +1,5 @@
 import { assertWithinBudget } from '../config.js';
+import { ENGINE_SYNC_PATCH_SCHEMA } from './schema.js';
 import {
   parseGeneratedFileSet,
   type GeneratedFileSet,
@@ -16,7 +17,8 @@ const CONTENT_TYPE_JSON = 'application/json';
 const HTTP_REFERER_HEADER = 'https://github.com/searchapi-n8n-sync-loop';
 const APP_TITLE_HEADER = 'searchapi-n8n-sync-loop';
 const DETERMINISTIC_TEMPERATURE = 0;
-const JSON_OBJECT_RESPONSE_FORMAT = 'json_object';
+const JSON_SCHEMA_RESPONSE_FORMAT = 'json_schema';
+const ENGINE_SYNC_PATCH_SCHEMA_NAME = 'engine_sync_patch';
 const SYSTEM_ROLE = 'system';
 const USER_ROLE = 'user';
 const TEXT_CONTENT_TYPE = 'text';
@@ -100,7 +102,14 @@ export class OpenRouterClient implements LlmClient {
         model: params.model,
         temperature: DETERMINISTIC_TEMPERATURE,
         max_tokens: MAX_COMPLETION_TOKENS,
-        response_format: { type: JSON_OBJECT_RESPONSE_FORMAT },
+        response_format: {
+          type: JSON_SCHEMA_RESPONSE_FORMAT,
+          json_schema: {
+            name: ENGINE_SYNC_PATCH_SCHEMA_NAME,
+            strict: true,
+            schema: ENGINE_SYNC_PATCH_SCHEMA,
+          },
+        },
         usage: { include: true },
         messages: [
           {
@@ -119,7 +128,7 @@ export class OpenRouterClient implements LlmClient {
 
     const payload = (await response.json()) as OpenRouterApiResponse;
     const rawText = payload.choices?.[0]?.message?.content ?? '';
-    const parsed = parseGeneratedFileSet(rawText, OPENROUTER_PROVIDER_LABEL);
+    const parsed = parseGeneratedFileSet(rawText, OPENROUTER_PROVIDER_LABEL, params.engine);
 
     const costUsd = payload.usage?.cost;
     if (typeof costUsd !== 'number' || !Number.isFinite(costUsd) || costUsd < 0) {

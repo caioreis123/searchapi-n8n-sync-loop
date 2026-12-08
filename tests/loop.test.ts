@@ -728,3 +728,103 @@ test('openDraftPr validates origin remote against forkRepo before branching or p
     rmSync(repoDir, { recursive: true, force: true });
   }
 });
+
+test('runSyncLoop applies compact output with deterministic catalog patching and passes all written files to openDraftPr', async () => {
+  const repoDir = createFakeTargetRepo();
+  const cacheDir = mkdtempSync(join(tmpdir(), 'loop-compact-cache-'));
+  const auditLogDir = mkdtempSync(join(tmpdir(), 'loop-compact-audit-'));
+  let prWrittenFiles: string[] = [];
+
+  try {
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes('openapi/google_finance.yaml')) {
+        return new Response(
+          `openapi: 3.0.0\ninfo:\n  title: Google Finance\npaths:\n  /search:\n    get:\n      parameters:\n        - name: q\n          in: query\n          required: true\n          schema:\n            type: string\n`,
+          { status: 200 },
+        );
+      }
+      if (url.includes('searchapi.io/docs/')) {
+        return new Response('', { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          model: 'anthropic/claude-haiku-4.5',
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  summary: 'Add google_finance',
+                  riskFlags: [],
+                  catalog: {
+                    groupValue: 'googleSearch',
+                    groupName: 'Google',
+                    action: 'Search Google Finance',
+                    description: 'Get stock quotes',
+                  },
+                  engineFile: 'export const google_finance = {};',
+                  testFile: '// test google_finance',
+                }),
+              },
+            },
+          ],
+          usage: { prompt_tokens: 100, completion_tokens: 50, cost: 0.005 },
+        }),
+        { status: 200 },
+      );
+    };
+
+    const config = loadConfig({
+      LOOP_ENABLED: 'true',
+      OPENROUTER_API_KEY: 'test-key',
+      TARGET_REPO_PATH: repoDir,
+      CACHE_DIR: cacheDir,
+      AUDIT_LOG_DIR: auditLogDir,
+      FORK_REPO: 'example/n8n-nodes-searchapi',
+    });
+
+    const audit = await runSyncLoop({
+      config,
+      targetEngine: 'google_finance',
+      dryRun: false,
+      fetchImpl: fakeFetch,
+      verifyImpl: () => ({
+        passed: true,
+        gates: [{ name: 'lint', passed: true, output: 'ok' }],
+        missingParams: [],
+      }),
+      openPrImpl: async (opts) => {
+        prWrittenFiles = opts.writtenFiles;
+        return 'https://github.com/example/n8n-nodes-searchapi/pull/77';
+      },
+    });
+
+    assert.equal(audit.status, 'pr_opened');
+    assert.deepEqual(prWrittenFiles, [
+      'nodes/SearchApi/engines/google_finance.ts',
+      'test/google_finance.test.mjs',
+      'nodes/SearchApi/engines/index.ts',
+      'nodes/SearchApi/shared/groups.ts',
+      'nodes/SearchApi/shared/actions.ts',
+    ]);
+    assert.ok(
+      readFileSync(join(repoDir, 'nodes', 'SearchApi', 'engines', 'index.ts'), 'utf8').includes(
+        "export { google_finance } from './google_finance';",
+      ),
+    );
+    assert.ok(
+      readFileSync(join(repoDir, 'nodes', 'SearchApi', 'shared', 'groups.ts'), 'utf8').includes(
+        "engines: ['google_finance']",
+      ),
+    );
+    assert.ok(
+      readFileSync(join(repoDir, 'nodes', 'SearchApi', 'shared', 'actions.ts'), 'utf8').includes(
+        'google_finance: { action: "Search Google Finance", description: "Get stock quotes" },',
+      ),
+    );
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(cacheDir, { recursive: true, force: true });
+    rmSync(auditLogDir, { recursive: true, force: true });
+  }
+});

@@ -8,9 +8,10 @@ import { IGNORED_EXTRA_PARAMS } from '../detector/drift.js';
 import { extractQueryParamsFromEngineSource, inspectTargetRepo } from '../detector/inspect-repo.js';
 import { AnthropicBatchClient } from '../llm/anthropic-batch.js';
 import type { GenerationPrompts } from '../llm/prompt.js';
+import { resolveGeneratedFiles } from '../llm/schema.js';
 import { fetchOpenApiSpecs } from '../openapi/discover.js';
 import type { EngineSpec } from '../openapi/parse.js';
-import { applyGeneratedFiles } from '../runner/apply.js';
+import { applyGeneratedFiles, patchCatalogFiles } from '../runner/apply.js';
 import { buildEnginePromptsForRepo, runSyncLoop } from '../runner/loop.js';
 import { runVerificationGates } from '../runner/verify.js';
 import { REPLAY_EVAL_FIXTURES, type EvalFixture } from './fixtures.js';
@@ -395,7 +396,11 @@ async function runBatchEvalsForModel(options: {
       }
 
       try {
-        applyGeneratedFiles(entry.prepared.worktreeDir, entry.fixture.engine, itemResult.parsed.files);
+        const filesToApply = resolveGeneratedFiles(itemResult.parsed, entry.fixture.engine);
+        applyGeneratedFiles(entry.prepared.worktreeDir, entry.fixture.engine, filesToApply);
+        if (itemResult.parsed.catalog) {
+          patchCatalogFiles(entry.prepared.worktreeDir, entry.fixture.engine, itemResult.parsed.catalog);
+        }
         const verification = verifyFn({
           targetRepoPath: entry.prepared.worktreeDir,
           openApiDir: entry.openApiDir,

@@ -1,7 +1,9 @@
 import { spawnSync } from 'node:child_process';
 import { assertWithinBudget } from '../config.js';
+import { ENGINE_SYNC_PATCH_SCHEMA, normalizeGeneratedPayload } from './schema.js';
 import {
   parseGeneratedFileSet,
+  type GeneratedFileSet,
   type LlmClient,
   type LlmGenerateParams,
   type LlmResponse,
@@ -12,6 +14,7 @@ const CLAUDE_COMMAND = 'claude';
 const FLAG_PRINT = '-p';
 const FLAG_OUTPUT_FORMAT = '--output-format';
 const OUTPUT_FORMAT_JSON = 'json';
+const FLAG_JSON_SCHEMA = '--json-schema';
 const FLAG_NO_SESSION_PERSISTENCE = '--no-session-persistence';
 const FLAG_DISABLE_SLASH_COMMANDS = '--disable-slash-commands';
 const FLAG_STRICT_MCP_CONFIG = '--strict-mcp-config';
@@ -53,6 +56,7 @@ export type ClaudeCliExecFn = (
 
 interface ClaudeCliJsonResponse {
   is_error?: boolean;
+  structured_output?: unknown;
   result?: unknown;
   model?: string;
   total_cost_usd?: unknown;
@@ -129,6 +133,8 @@ export class ClaudeCliClient implements LlmClient {
       FLAG_PRINT,
       FLAG_OUTPUT_FORMAT,
       OUTPUT_FORMAT_JSON,
+      FLAG_JSON_SCHEMA,
+      JSON.stringify(ENGINE_SYNC_PATCH_SCHEMA),
       FLAG_NO_SESSION_PERSISTENCE,
       FLAG_DISABLE_SLASH_COMMANDS,
       FLAG_STRICT_MCP_CONFIG,
@@ -173,8 +179,21 @@ export class ClaudeCliClient implements LlmClient {
       throw new Error(`Claude CLI exited with status ${result.status}: ${errorDetail}`);
     }
 
-    const rawText = typeof payload.result === 'string' ? payload.result : '';
-    const parsed = parseGeneratedFileSet(rawText, CLAUDE_PROVIDER_LABEL);
+    const hasStructuredOutput =
+      payload.structured_output !== undefined && payload.structured_output !== null;
+    const rawText = hasStructuredOutput
+      ? JSON.stringify(payload.structured_output)
+      : typeof payload.result === 'string'
+        ? payload.result
+        : '';
+    let parsed: GeneratedFileSet;
+    if (hasStructuredOutput) {
+      parsed = normalizeGeneratedPayload(payload.structured_output, params.engine);
+    } else if (payload.result !== null && typeof payload.result === 'object') {
+      parsed = normalizeGeneratedPayload(payload.result, params.engine);
+    } else {
+      parsed = parseGeneratedFileSet(rawText, CLAUDE_PROVIDER_LABEL, params.engine);
+    }
 
     const costUsd = payload.total_cost_usd;
     if (typeof costUsd !== 'number' || !Number.isFinite(costUsd) || costUsd < 0) {

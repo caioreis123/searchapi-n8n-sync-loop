@@ -107,13 +107,14 @@ npm run typecheck
 
 ## Cost Optimization
 
-The loop applies five cost-control principles across local runs, evals, and CI:
+The loop applies six cost-control principles across local runs, evals, and CI:
 
 1. **Static Prefix Cache (`sharedContextPrompt`):** `buildGenerationPrompts` places the static instructions (`systemPrompt`) and the shared repository context (`nodes/SearchApi/engines/index.ts`, `nodes/SearchApi/shared/groups.ts`, `nodes/SearchApi/shared/actions.ts`, and `test/bing-pagination.test.mjs`, ~15k+ tokens—well above Anthropic's 1,024–4,096 token cache minimum) before the engine-specific `userPrompt`. `OpenRouterClient` and `AnthropicBatchClient` mark `sharedContextPrompt` with `cache_control: { type: 'ephemeral' }`, and `ClaudeCliClient` places it first in `stdin`, giving up to **90% input discount** on repair retries and across engines.
 2. **Model Tiering (`haiku` → `sonnet`):** Attempt 1 always runs on the primary model (`anthropic/claude-haiku-4.5` or `haiku`) and escalates to `anthropic/claude-sonnet-4.5` (or `sonnet`) only when a deterministic verification gate fails.
 3. **Subscription vs. API (`LLM_PROVIDER`):** Local development and evals run through `ClaudeCliClient` (`LLM_PROVIDER=claude-cli`) on your local Claude Code subscription with `$0` API spend, while CI uses `OpenRouterClient` (`LLM_PROVIDER=openrouter`).
 4. **Anthropic Batch API (`--batch`):** Running `ANTHROPIC_API_KEY=... npm run eval -- --batch` prepares each model's 5 eval worktrees up front and submits all 5 initial generation requests in a single `/v1/messages/batches` job. This stacks the **50% Batch API discount** with the **90% prompt cache read discount** before applying patches and running the 5 local verification gates per worktree.
 5. **10× Baseline Cost Spike Cap & Alerting (`src/runner/cost-guard.ts`):** Before each run, `computeBaselineCostUsd` computes the median `totalCostUsd` across the last 20 qualifying runs (`pr_opened` or `verified_dry_run`) in `audit-logs/` (or falls back to `BASELINE_COST_USD`). `resolveEffectiveCostCap` caps the run at `min(MAX_COST_USD, COST_SPIKE_MULTIPLIER × baseline)` (`10×` by default) and checks spend immediately after every LLM response; on breach, it resets the target repo, logs a `::error title=Cost Guard Alert::` GitHub Actions annotation, posts a Slack/Discord JSON alert to `COST_ALERT_WEBHOOK_URL`, and writes `costAlert` into `audit-logs/<runId>.json` without opening a PR.
+6. **Strict Structured Outputs & Deterministic Catalog Patching (`src/llm/schema.ts`, `src/runner/apply.ts`):** All three adapters enforce `ENGINE_SYNC_PATCH_SCHEMA` (`response_format: { type: 'json_schema', strict: true }` on OpenRouter, `--json-schema` on Claude CLI, and forced `emit_engine_patch` tool use on Anthropic Batch). Instead of re-emitting `index.ts`, `groups.ts`, and `actions.ts`, the LLM returns a compact `{ summary, riskFlags, catalog, engineFile, testFile }` payload and `patchCatalogFiles` patches the 3 catalog files idempotently—cutting output tokens by ~40–60% per new engine and eliminating schema-drift parsing failures.
 
 ## Eval Scorecard
 

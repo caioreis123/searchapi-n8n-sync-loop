@@ -1,3 +1,12 @@
+import {
+  normalizeGeneratedPayload,
+  type CatalogRegistration,
+  type GeneratedFileEntry,
+  type GeneratedFileSet,
+} from './schema.js';
+
+export type { CatalogRegistration, GeneratedFileEntry, GeneratedFileSet };
+
 const MARKDOWN_JSON_FENCE_PATTERN = /^```(?:json)?\s*([\s\S]*?)\s*```$/i;
 
 export interface LlmUsage {
@@ -5,12 +14,6 @@ export interface LlmUsage {
   completionTokens: number;
   cachedTokens: number;
   costUsd: number;
-}
-
-export interface GeneratedFileSet {
-  files: Array<{ path: string; content: string }>;
-  summary: string;
-  riskFlags: string[];
 }
 
 export interface LlmResponse {
@@ -22,6 +25,7 @@ export interface LlmResponse {
 
 export interface LlmGenerateParams {
   model: string;
+  engine?: string;
   systemPrompt: string;
   sharedContextPrompt?: string;
   userPrompt: string;
@@ -38,29 +42,16 @@ export function stripMarkdownCodeFence(rawText: string): string {
   return fenceMatch?.[1] ? fenceMatch[1].trim() : trimmedText;
 }
 
-export function parseGeneratedFileSet(rawText: string, providerLabel: string): GeneratedFileSet {
-  const parsed = JSON.parse(stripMarkdownCodeFence(rawText)) as Partial<GeneratedFileSet>;
-
-  if (
-    !parsed ||
-    typeof parsed !== 'object' ||
-    !Array.isArray(parsed.files) ||
-    !parsed.files.every(
-      (file) =>
-        file !== null &&
-        typeof file === 'object' &&
-        typeof file.path === 'string' &&
-        typeof file.content === 'string',
-    )
-  ) {
-    throw new Error(
-      `${providerLabel} response JSON must contain a "files" array of { path: string, content: string }.`,
-    );
+export function parseGeneratedFileSet(
+  rawText: string,
+  providerLabel: string,
+  engine?: string,
+): GeneratedFileSet {
+  const parsed = JSON.parse(stripMarkdownCodeFence(rawText)) as unknown;
+  try {
+    return normalizeGeneratedPayload(parsed, engine);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`${providerLabel} ${detail}`);
   }
-
-  return {
-    files: parsed.files,
-    summary: typeof parsed.summary === 'string' ? parsed.summary : '',
-    riskFlags: Array.isArray(parsed.riskFlags) ? parsed.riskFlags.map(String) : [],
-  };
 }
