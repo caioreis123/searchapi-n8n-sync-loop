@@ -111,7 +111,7 @@ function extractDefaultValue(rawDefault: unknown): string | number | boolean | u
 
 export function parseOpenApiSpec(engine: string, yamlContent: string, docsUrlOverride?: string): EngineSpec {
   assertValidEngineName(engine);
-  const document = (parseYaml(yamlContent) ?? {}) as RawOpenApiDocument;
+  const document = (parseYaml(yamlContent, { uniqueKeys: false }) ?? {}) as RawOpenApiDocument;
   const rawParameters = document.paths?.[SEARCH_ENDPOINT_PATH]?.get?.parameters ?? [];
   const componentParameters = document.components?.parameters ?? {};
   const sanitizedParams: SanitizedParam[] = [];

@@ -178,3 +178,25 @@ test('fetchOpenApiSpecs rejects invalid engine names before touching filesystem'
     rmSync(tempCacheDir, { recursive: true, force: true });
   }
 });
+
+test('parseOpenApiSpec tolerates duplicate YAML keys in upstream specs', () => {
+  const duplicateKeyYaml = `
+openapi: 3.0.0
+info:
+  title: Gemini API
+paths:
+  /search:
+    get:
+      parameters:
+        - name: gl
+          in: query
+          schema:
+            type: string
+            enum: ["us", "br"]
+            default: us
+            enum: ["us", "gb"]
+`;
+  const spec = parseOpenApiSpec('gemini', duplicateKeyYaml);
+  assert.equal(spec.engine, 'gemini');
+  assert.deepEqual(spec.params[0]?.enumValues, ['us', 'gb']);
+});
