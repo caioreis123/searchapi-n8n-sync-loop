@@ -135,6 +135,7 @@ Each fixture is stripped from a detached git worktree, regenerated in `--dry-run
 
 - **352** OpenAPI engines discovered on `searchapi.io` vs. **58** implemented in `n8n-nodes-searchapi` (`298` missing engines, `17` existing engines with missing query parameters).
 - Also surfaced a real upstream YAML bug: `https://www.searchapi.io/openapi/gemini.yaml` has a duplicate `enum:` key at line 42 (handled via `{ uniqueKeys: false }`).
+- **Live loop-generated Draft PR (on fork):** [caioreis123/n8n-nodes-searchapi#1](https://github.com/caioreis123/n8n-nodes-searchapi/pull/1) (`google_ai_mode` `conversation_token` sync, `haiku`, `1` attempt, `$0.0080`, `5/5` gates passed).
 
 ## GitHub Actions
 
