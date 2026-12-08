@@ -3,9 +3,11 @@ import { fetchOpenApiSpecs } from './openapi/discover.js';
 import { inspectTargetRepo } from './detector/inspect-repo.js';
 import { detectDrift } from './detector/drift.js';
 import { runSyncLoop } from './runner/loop.js';
+import { runReplayEvals } from './evals/run-evals.js';
 
 const COMMAND_DETECT = 'detect';
 const COMMAND_RUN = 'run';
+const COMMAND_EVAL = 'eval';
 const FLAG_ENGINE = '--engine';
 const FLAG_DRY_RUN = '--dry-run';
 const FLAG_PREFIX = '--';
@@ -41,7 +43,13 @@ async function main(): Promise<void> {
     return;
   }
 
-  console.error('Usage: tsx src/cli.ts <detect|run> [--engine <name>] [--dry-run]');
+  if (command === COMMAND_EVAL) {
+    const scorecardPath = await runReplayEvals({ config });
+    console.log(scorecardPath);
+    return;
+  }
+
+  console.error('Usage: tsx src/cli.ts <detect|run|eval> [--engine <name>] [--dry-run]');
   process.exitCode = EXIT_CODE_FAILURE;
 }
 

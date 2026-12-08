@@ -1,0 +1,57 @@
+name: Weekly SearchApi OpenAPI-to-n8n Sync Loop
+
+on:
+  schedule:
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+    inputs:
+      engine:
+        description: 'Optional single engine to sync'
+        required: false
+        type: string
+      dry_run:
+        description: 'Run verification without opening a PR'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  sync-loop:
+    runs-on: ubuntu-latest
+    if: ${{ vars.LOOP_ENABLED == 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.FORK_REPO }}
+          path: target-repo
+          token: ${{ secrets.FORK_PR_TOKEN }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+      - run: npm ci
+        working-directory: target-repo
+      - name: Run sync loop
+        env:
+          LOOP_ENABLED: ${{ vars.LOOP_ENABLED }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          FORK_REPO: ${{ vars.FORK_REPO }}
+          GH_TOKEN: ${{ secrets.FORK_PR_TOKEN }}
+          TARGET_REPO_PATH: ${{ github.workspace }}/target-repo
+          MAX_COST_USD: '0.50'
+          INPUT_ENGINE: ${{ inputs.engine }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          ARGS=()
+          if [ -n "$INPUT_ENGINE" ]; then ARGS+=(--engine "$INPUT_ENGINE"); fi
+          if [ "$INPUT_DRY_RUN" = "true" ]; then ARGS+=(--dry-run); fi
+          npm run run -- "${ARGS[@]}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: loop-audit-logs
+          path: audit-logs/

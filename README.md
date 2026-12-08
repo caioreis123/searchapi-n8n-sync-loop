@@ -1,0 +1,122 @@
+# searchapi-n8n-sync-loop
+
+An unattended, self-verifying AI loop that detects OpenAPI-to-n8n drift against `SearchApi/n8n-nodes-searchapi`, generates or updates TypeScript engine code and tests via OpenRouter, verifies changes against the target repo's gates, and opens a Draft PR on a fork.
+
+## Why Deterministic-First + Two-Tier Model Routing
+
+Most of the work—discovering engines, caching OpenAPI specs, sanitizing descriptions, and diffing parameters—needs zero LLM tokens (`npm run detect` costs `$0`). The LLM is invoked only when drift exists, scoped to a single engine per run:
+
+- **Primary tier (`anthropic/claude-haiku-4.5`):** Fast, low-cost first generation pass with prompt caching (`cache_control: { type: 'ephemeral' }`) on the system prompt.
+- **Escalation tier (`anthropic/claude-sonnet-4.5`):** Triggered automatically only if a deterministic verification gate fails, receiving the exact gate failure output to repair the patch.
+
+## 6-Stage Architecture
+
+```text
+  [1. Discover & Parse] ──▶ [2. Zero-LLM Drift] ──▶ [3. OpenRouter LLM]
+   searchapi.io/openapi      nodes/SearchApi/         Haiku 4.5 (attempt 1)
+   ETag cache + sanitize     engines/*.ts diff        Sonnet 4.5 (retries)
+                                                            │
+  [6. Replay Evals]         [5. Draft PR Handoff] ◀── [4. Apply & Verify]
+   5 real engines x          Target FORK_REPO only     Allowlisted paths +
+   2 models -> scorecard.md  + audit-logs/*.json       5 hard repo gates
+```
+
+1. **Discovery & Sanitized Parsing (`src/openapi/`):** Scrapes public engine slugs from `https://www.searchapi.io/docs/google`, fetches `https://www.searchapi.io/openapi/<engine>.yaml` with `If-None-Match` ETag caching into `.cache/openapi/`, and strips untrusted instruction patterns from descriptions.
+2. **Zero-LLM Drift Detection (`src/detector/`):** Scans `nodes/SearchApi/engines/*.ts` for `routing.request.qs` keys and diffs against parsed OpenAPI specs to report `missingEngines` and `parameterDrift`.
+3. **LLM Adapter & Prompt Builder (`src/llm/`):** Calls OpenRouter (`/chat/completions`) with temperature `0`, JSON response format, 2 sibling engine reference files, catalog files (`index.ts`, `groups.ts`, `actions.ts`), and `test/bing-pagination.test.mjs`.
+4. **Least-Privilege Applier & Hard Verification Gates (`src/runner/apply.ts`, `src/runner/verify.ts`):**
+   - Path allowlist restricts writes strictly to:
+     - `nodes/SearchApi/engines/<engine>.ts`
+     - `nodes/SearchApi/engines/index.ts`
+     - `nodes/SearchApi/shared/groups.ts`
+     - `nodes/SearchApi/shared/actions.ts`
+     - `test/<engine>.test.mjs`
+   - Runs 5 gates: `check:enums --strict` (with an isolated `OPENAPI_DIR`), `npm run lint`, `npm run build`, `npm test`, and `openapi-parity`.
+5. **Repair Loop & Draft PR Handoff (`src/runner/loop.ts`, `src/handoff/pr.ts`):** Retries up to `MAX_RETRIES` (default `2`), escalates to `OPENROUTER_ESCALATION_MODEL`, writes JSON telemetry to `audit-logs/run-<timestamp>.json`, and opens a Draft PR on `FORK_REPO` via `gh` (never upstream).
+6. **Replay Evals (`src/evals/`):** Strips existing engines in isolated git worktrees and replays generation across models to measure gate pass rate, parameter recall/precision, attempts, cost, and latency.
+
+## Safety Controls
+
+| Control | Env Var | Default | Behavior |
+|---|---|---|---|
+| **Kill Switch** | `LOOP_ENABLED` | `false` | Aborts `run` immediately before any network or LLM call unless set to `'true'`. |
+| **Hard Budget Cap** | `MAX_COST_USD` | `0.50` | Aborts before issuing an LLM request once `spentUsd >= maxCostUsd`. |
+| **Scope Cap** | — | `1` engine / run | Processes at most one missing or drifted engine per execution. |
+| **Retry Cap** | `MAX_RETRIES` | `2` | Maximum 3 total attempts (1 primary + 2 escalated repair passes). |
+| **Fork-Only PRs** | `FORK_REPO` | `""` | Refuses to open a PR if `FORK_REPO` is unset; never targets upstream directly. |
+
+## Usage
+
+Install dependencies (Node.js 22+ required):
+
+```bash
+npm install
+```
+
+### Configuration
+
+| Variable | Default | Description |
+|---|---|---|
+| `LOOP_ENABLED` | `false` | Must be `'true'` to execute `run`. |
+| `OPENROUTER_API_KEY` | `""` | Required for `run` and `eval`. |
+| `OPENROUTER_PRIMARY_MODEL` | `anthropic/claude-haiku-4.5` | Initial model used on attempt 1. |
+| `OPENROUTER_ESCALATION_MODEL` | `anthropic/claude-sonnet-4.5` | Model used on repair retries. |
+| `MAX_COST_USD` | `0.50` | Per-run USD spend cap. |
+| `MAX_RETRIES` | `2` | Repair attempts after initial gate failure. |
+| `TARGET_REPO_PATH` | `/Users/caio.reis/caito/n8n-nodes-searchapi` | Local checkout of the target fork. |
+| `FORK_REPO` | `""` | GitHub `owner/repo` fork for Draft PR creation. |
+
+### Commands
+
+```bash
+# 1. Zero-LLM drift report (safe, $0 cost)
+npm run detect
+npm run detect -- --engine google_finance
+
+# 2. Run sync loop in dry-run mode (generates + verifies locally, no PR)
+LOOP_ENABLED=true npm run run -- --dry-run
+LOOP_ENABLED=true npm run run -- --engine google_finance --dry-run
+
+# 3. Run full sync loop and open a Draft PR on FORK_REPO
+LOOP_ENABLED=true FORK_REPO=your-user/n8n-nodes-searchapi npm run run
+
+# 4. Run replay evaluation suite across primary and escalation models
+OPENROUTER_API_KEY=... npm run eval
+
+# 5. Run unit tests and TypeScript typecheck
+npm test
+npm run typecheck
+```
+
+## Eval Scorecard
+
+`npm run eval` replays 5 real engines from `n8n-nodes-searchapi` across `OPENROUTER_PRIMARY_MODEL` and `OPENROUTER_ESCALATION_MODEL`:
+
+- `google_ai_overview` (`simple`)
+- `google_news` (`simple`)
+- `google_jobs` (`medium`)
+- `redfin_search` (`medium`)
+- `youtube_comments` (`complex`)
+
+Each fixture is stripped from a detached git worktree, regenerated in `--dry-run` mode, verified against all 5 gates, and scored for parameter recall and precision against the ground-truth engine source. Results are written to `eval-output/scorecard.md` and `eval-output/eval-results.json`.
+
+Expected scorecard columns produced by `renderScorecardMarkdown`:
+
+```markdown
+| Model | Engine | Gates Passed | Param Recall | Param Precision | Attempts | Cost (USD) | Duration (ms) |
+```
+
+## GitHub Actions
+
+`.github/workflows/weekly-sync.yml` runs every Monday at `09:00 UTC` (`0 9 * * 1`) and supports manual `workflow_dispatch` with optional `engine` and `dry_run` inputs (defaulting `dry_run` to `true` on manual dispatch).
+
+- **Kill switch:** Job skips completely unless repository variable `vars.LOOP_ENABLED == 'true'`.
+- **Least-privilege permissions:** Top-level `permissions: contents: read`; fork pushes and Draft PRs use `secrets.FORK_PR_TOKEN` scoped to `vars.FORK_REPO`.
+- **Audit trail:** Uploads `audit-logs/` as a workflow artifact on every run (`if: always()`).
+
+## Known Failure Modes
+
+1. **Non-standard pagination:** Engines with custom cursor/token pagination or multi-step response wrapping (e.g., upstream PR `#22` patterns) can fail `test/<engine>.test.mjs` or require human adjustment beyond `qs` routing.
+2. **Subjective n8n UI grouping & labels:** Assigning a new engine to the right category in `nodes/SearchApi/shared/groups.ts` or action metadata in `nodes/SearchApi/shared/actions.ts` has product-judgment tradeoffs that deterministic gates cannot fully validate.
+3. **Upstream OpenAPI spec lag:** When `searchapi.io/openapi/<engine>.yaml` lags behind docs or omits undocumented parameters, `detect` and `openapi-parity` mirror the spec rather than live API behavior.
+4. **Gate exhaustion:** If all `MAX_RETRIES + 1` attempts fail verification, the loop aborts with status `aborted_gate_failure`, exits non-zero, writes the audit log, and opens no PR—leaving the working tree in `TARGET_REPO_PATH` dirty until inspected or reset.
