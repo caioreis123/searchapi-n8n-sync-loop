@@ -1,6 +1,12 @@
 import { spawnSync } from 'node:child_process';
 import { assertWithinBudget } from '../config.js';
-import { parseGeneratedFileSet, type LlmClient, type LlmResponse, type LlmUsage } from './types.js';
+import {
+  parseGeneratedFileSet,
+  type LlmClient,
+  type LlmGenerateParams,
+  type LlmResponse,
+  type LlmUsage,
+} from './types.js';
 
 const CLAUDE_COMMAND = 'claude';
 const FLAG_PRINT = '-p';
@@ -20,6 +26,7 @@ const DEFAULT_CLI_TIMEOUT_MS = 180_000;
 const MAX_BUFFER_BYTES = 10 * 1024 * 1024;
 const MAX_ERROR_BODY_LENGTH = 300;
 const CLAUDE_PROVIDER_LABEL = 'Claude CLI';
+const PROMPT_SECTION_SEPARATOR = '\n\n';
 const ANTHROPIC_PREFIX = 'anthropic/';
 const CLAUDE_MODEL_PREFIX = 'claude-';
 
@@ -111,14 +118,13 @@ export class ClaudeCliClient implements LlmClient {
     return this.spentUsd;
   }
 
-  async generateFiles(params: {
-    model: string;
-    systemPrompt: string;
-    userPrompt: string;
-  }): Promise<LlmResponse> {
+  async generateFiles(params: LlmGenerateParams): Promise<LlmResponse> {
     assertWithinBudget(this.spentUsd, this.maxCostUsd);
 
     const normalizedModel = normalizeClaudeModel(params.model);
+    const stdinPrompt = params.sharedContextPrompt
+      ? `${params.sharedContextPrompt}${PROMPT_SECTION_SEPARATOR}${params.userPrompt}`
+      : params.userPrompt;
     const args = [
       FLAG_PRINT,
       FLAG_OUTPUT_FORMAT,
@@ -137,7 +143,7 @@ export class ClaudeCliClient implements LlmClient {
     ];
 
     const result = this.execImpl(this.command, args, {
-      input: params.userPrompt,
+      input: stdinPrompt,
       encoding: UTF8_ENCODING,
       timeout: this.timeoutMs,
     });

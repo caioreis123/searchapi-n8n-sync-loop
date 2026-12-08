@@ -11,6 +11,8 @@ test('loadConfig defaults loopEnabled to false and sets safe defaults', () => {
   assert.equal(config.escalationModel, 'anthropic/claude-sonnet-4.5');
   assert.equal(config.maxCostUsd, 0.5);
   assert.equal(config.maxRetries, 2);
+  assert.equal(config.anthropicApiKey, '');
+  assert.equal(config.anthropicBaseUrl, 'https://api.anthropic.com');
 });
 
 test('loadConfig supports LLM_PROVIDER=claude-cli with Claude defaults and rejects unknown providers', () => {
@@ -54,16 +56,24 @@ test('assertWithinBudget throws when spentUsd meets or exceeds maxCostUsd', () =
   assert.throws(() => assertWithinBudget(0.75, 0.5), /Budget cap exceeded/);
 });
 
-test('parseCliArgs supports --engine and --engine= and rejects missing or invalid values', () => {
+test('parseCliArgs supports --engine, --engine=, --dry-run, and --batch and rejects missing or invalid values', () => {
   assert.deepEqual(parseCliArgs(['node', 'cli.ts', 'detect', '--engine', 'google_finance']), {
     command: 'detect',
     targetEngine: 'google_finance',
     dryRun: false,
+    batch: false,
   });
   assert.deepEqual(parseCliArgs(['node', 'cli.ts', 'run', '--engine=google_jobs', '--dry-run']), {
     command: 'run',
     targetEngine: 'google_jobs',
     dryRun: true,
+    batch: false,
+  });
+  assert.deepEqual(parseCliArgs(['node', 'cli.ts', 'eval', '--batch']), {
+    command: 'eval',
+    targetEngine: undefined,
+    dryRun: false,
+    batch: true,
   });
 
   assert.throws(() => parseCliArgs(['node', 'cli.ts', 'run', '--engine']), /--engine requires a value/);

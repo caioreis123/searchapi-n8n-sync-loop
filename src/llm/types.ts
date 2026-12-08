@@ -20,13 +20,16 @@ export interface LlmResponse {
   model: string;
 }
 
+export interface LlmGenerateParams {
+  model: string;
+  systemPrompt: string;
+  sharedContextPrompt?: string;
+  userPrompt: string;
+}
+
 export interface LlmClient {
   readonly totalSpentUsd: number;
-  generateFiles(params: {
-    model: string;
-    systemPrompt: string;
-    userPrompt: string;
-  }): Promise<LlmResponse>;
+  generateFiles(params: LlmGenerateParams): Promise<LlmResponse>;
 }
 
 export function stripMarkdownCodeFence(rawText: string): string {

@@ -3,11 +3,12 @@ import {
   parseGeneratedFileSet,
   type GeneratedFileSet,
   type LlmClient,
+  type LlmGenerateParams,
   type LlmResponse,
   type LlmUsage,
 } from './types.js';
 
-export type { GeneratedFileSet, LlmClient, LlmResponse, LlmUsage };
+export type { GeneratedFileSet, LlmClient, LlmGenerateParams, LlmResponse, LlmUsage };
 
 const CHAT_COMPLETIONS_PATH = '/chat/completions';
 const HTTP_METHOD_POST = 'POST';
@@ -60,15 +61,31 @@ export class OpenRouterClient implements LlmClient {
     return this.spentUsd;
   }
 
-  async generateFiles(params: {
-    model: string;
-    systemPrompt: string;
-    userPrompt: string;
-  }): Promise<LlmResponse> {
+  async generateFiles(params: LlmGenerateParams): Promise<LlmResponse> {
     assertWithinBudget(this.spentUsd, this.maxCostUsd);
     if (!this.apiKey) {
       throw new Error('OPENROUTER_API_KEY is required for LLM generation.');
     }
+
+    const systemContent = params.sharedContextPrompt
+      ? [
+          {
+            type: TEXT_CONTENT_TYPE,
+            text: params.systemPrompt,
+          },
+          {
+            type: TEXT_CONTENT_TYPE,
+            text: params.sharedContextPrompt,
+            cache_control: { type: EPHEMERAL_CACHE_TYPE },
+          },
+        ]
+      : [
+          {
+            type: TEXT_CONTENT_TYPE,
+            text: params.systemPrompt,
+            cache_control: { type: EPHEMERAL_CACHE_TYPE },
+          },
+        ];
 
     const response = await this.fetchImpl(`${this.baseUrl}${CHAT_COMPLETIONS_PATH}`, {
       method: HTTP_METHOD_POST,
@@ -88,13 +105,7 @@ export class OpenRouterClient implements LlmClient {
         messages: [
           {
             role: SYSTEM_ROLE,
-            content: [
-              {
-                type: TEXT_CONTENT_TYPE,
-                text: params.systemPrompt,
-                cache_control: { type: EPHEMERAL_CACHE_TYPE },
-              },
-            ],
+            content: systemContent,
           },
           { role: USER_ROLE, content: params.userPrompt },
         ],

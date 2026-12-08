@@ -5,9 +5,14 @@ import { join } from 'node:path';
 import ts from 'typescript';
 import type { LoopConfig } from '../config.js';
 import { IGNORED_EXTRA_PARAMS } from '../detector/drift.js';
-import { extractQueryParamsFromEngineSource } from '../detector/inspect-repo.js';
-import { runSyncLoop } from '../runner/loop.js';
-import type { runVerificationGates } from '../runner/verify.js';
+import { extractQueryParamsFromEngineSource, inspectTargetRepo } from '../detector/inspect-repo.js';
+import { AnthropicBatchClient } from '../llm/anthropic-batch.js';
+import type { GenerationPrompts } from '../llm/prompt.js';
+import { fetchOpenApiSpecs } from '../openapi/discover.js';
+import type { EngineSpec } from '../openapi/parse.js';
+import { applyGeneratedFiles } from '../runner/apply.js';
+import { buildEnginePromptsForRepo, runSyncLoop } from '../runner/loop.js';
+import { runVerificationGates } from '../runner/verify.js';
 import { REPLAY_EVAL_FIXTURES, type EvalFixture } from './fixtures.js';
 
 const GIT_COMMAND = 'git';
@@ -202,6 +207,244 @@ export function renderScorecardMarkdown(results: EvalCaseResult[]): string {
   return [...header, ...rows, ''].join('\n');
 }
 
+interface PreparedEvalWorktree {
+  worktreeDir: string;
+  isolatedCacheDir: string;
+  isolatedAuditDir: string;
+  expectedPath: string;
+  expectedParams: string[];
+}
+
+interface PreparedBatchCase {
+  fixtureIndex: number;
+  customId: string;
+  fixture: EvalFixture;
+  startedAt: number;
+  prepared: PreparedEvalWorktree;
+  spec: EngineSpec;
+  openApiDir: string;
+  prompts: GenerationPrompts;
+}
+
+function createFailedEvalResult(engine: string, model: string, startedAt: number, attempts = 0, costUsd = 0): EvalCaseResult {
+  return {
+    engine,
+    model,
+    passedGates: false,
+    paramRecall: 0,
+    paramPrecision: 0,
+    attempts,
+    costUsd,
+    durationMs: Date.now() - startedAt,
+  };
+}
+
+function setupEvalWorktree(targetRepoPath: string, fixture: EvalFixture): PreparedEvalWorktree {
+  const uniqueSuffix = `${fixture.engine}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const worktreeDir = join(tmpdir(), `${WORKTREE_PREFIX}${uniqueSuffix}`);
+  const isolatedCacheDir = mkdtempSync(join(tmpdir(), `${CACHE_PREFIX}${fixture.engine}-`));
+  const isolatedAuditDir = mkdtempSync(join(tmpdir(), `${AUDIT_PREFIX}${fixture.engine}-`));
+  let worktreeCreated = false;
+
+  try {
+    const addWorktree = spawnSync(
+      GIT_COMMAND,
+      ['worktree', 'add', '--detach', worktreeDir, 'HEAD'],
+      {
+        cwd: targetRepoPath,
+        encoding: UTF8_ENCODING,
+      },
+    );
+    if (addWorktree.status !== 0) {
+      throw new Error(`Failed to create eval worktree: ${addWorktree.stderr}`);
+    }
+    worktreeCreated = true;
+
+    const sourceNodeModules = join(targetRepoPath, NODE_MODULES_DIR_NAME);
+    if (existsSync(sourceNodeModules)) {
+      symlinkSync(sourceNodeModules, join(worktreeDir, NODE_MODULES_DIR_NAME), SYMLINK_DIR_TYPE);
+    }
+
+    const expectedPath = join(
+      worktreeDir,
+      NODES_DIR_NAME,
+      SEARCH_API_DIR_NAME,
+      ENGINES_DIR_NAME,
+      `${fixture.engine}${TYPESCRIPT_EXTENSION}`,
+    );
+    const expectedParams = extractQueryParamsFromEngineSource(readFileSync(expectedPath, UTF8_ENCODING));
+    rmSync(expectedPath);
+    stripEngineFromCatalog(worktreeDir, fixture.engine);
+
+    return {
+      worktreeDir,
+      isolatedCacheDir,
+      isolatedAuditDir,
+      expectedPath,
+      expectedParams,
+    };
+  } catch (error) {
+    if (worktreeCreated) {
+      spawnSync(GIT_COMMAND, ['worktree', 'remove', '--force', worktreeDir], { cwd: targetRepoPath });
+    }
+    rmSync(isolatedCacheDir, { recursive: true, force: true });
+    rmSync(isolatedAuditDir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+function cleanupEvalWorktree(targetRepoPath: string, prepared: PreparedEvalWorktree): void {
+  spawnSync(GIT_COMMAND, ['worktree', 'remove', '--force', prepared.worktreeDir], {
+    cwd: targetRepoPath,
+  });
+  rmSync(prepared.isolatedCacheDir, { recursive: true, force: true });
+  rmSync(prepared.isolatedAuditDir, { recursive: true, force: true });
+}
+
+async function runBatchEvalsForModel(options: {
+  config: LoopConfig;
+  model: string;
+  fixtures: EvalFixture[];
+  fetchImpl?: typeof fetch;
+  verifyImpl?: typeof runVerificationGates;
+  batchClient?: AnthropicBatchClient;
+}): Promise<EvalCaseResult[]> {
+  const modelResults: Array<EvalCaseResult | undefined> = new Array(options.fixtures.length).fill(undefined);
+  const preparedCases: PreparedBatchCase[] = [];
+
+  for (let fixtureIndex = 0; fixtureIndex < options.fixtures.length; fixtureIndex += 1) {
+    const fixture = options.fixtures[fixtureIndex]!;
+    const startedAt = Date.now();
+    let prepared: PreparedEvalWorktree | undefined;
+
+    try {
+      prepared = setupEvalWorktree(options.config.targetRepoPath, fixture);
+      const { specs, openApiDir } = await fetchOpenApiSpecs({
+        cacheDir: prepared.isolatedCacheDir,
+        engines: [fixture.engine],
+        fetchImpl: options.fetchImpl,
+      });
+      const spec = specs.find((item) => item.engine === fixture.engine);
+      if (!spec) {
+        throw new Error(`OpenAPI spec not found for engine "${fixture.engine}".`);
+      }
+      const repoEngines = inspectTargetRepo(prepared.worktreeDir);
+      const prompts = buildEnginePromptsForRepo({
+        targetRepoPath: prepared.worktreeDir,
+        spec,
+        repoEngines,
+      });
+      preparedCases.push({
+        fixtureIndex,
+        customId: fixture.engine,
+        fixture,
+        startedAt,
+        prepared,
+        spec,
+        openApiDir,
+        prompts,
+      });
+    } catch {
+      if (prepared) {
+        cleanupEvalWorktree(options.config.targetRepoPath, prepared);
+      }
+      modelResults[fixtureIndex] = createFailedEvalResult(fixture.engine, options.model, startedAt);
+    }
+  }
+
+  if (preparedCases.length === 0) {
+    return modelResults.map((entry, index) => entry ?? createFailedEvalResult(options.fixtures[index]!.engine, options.model, Date.now()));
+  }
+
+  const batchClient =
+    options.batchClient ??
+    new AnthropicBatchClient({
+      apiKey: options.config.anthropicApiKey,
+      baseUrl: options.config.anthropicBaseUrl,
+      maxCostUsd: options.config.maxCostUsd,
+      fetchImpl: options.fetchImpl,
+    });
+  const verifyFn = options.verifyImpl ?? runVerificationGates;
+
+  try {
+    const { id: batchId } = await batchClient.createBatch(
+      preparedCases.map((entry) => ({
+        customId: entry.customId,
+        model: options.model,
+        systemPrompt: entry.prompts.systemPrompt,
+        sharedContextPrompt: entry.prompts.sharedContextPrompt,
+        userPrompt: entry.prompts.userPrompt,
+      })),
+    );
+    const { resultsUrl } = await batchClient.pollBatch(batchId);
+    const batchResults = await batchClient.fetchBatchResults(resultsUrl);
+
+    for (const entry of preparedCases) {
+      const itemResult = batchResults.get(entry.customId);
+      const costUsd = itemResult?.usage?.costUsd ?? 0;
+
+      if (!itemResult || !itemResult.succeeded || !itemResult.parsed) {
+        modelResults[entry.fixtureIndex] = createFailedEvalResult(
+          entry.fixture.engine,
+          options.model,
+          entry.startedAt,
+          itemResult ? 1 : 0,
+          costUsd,
+        );
+        continue;
+      }
+
+      try {
+        applyGeneratedFiles(entry.prepared.worktreeDir, entry.fixture.engine, itemResult.parsed.files);
+        const verification = verifyFn({
+          targetRepoPath: entry.prepared.worktreeDir,
+          openApiDir: entry.openApiDir,
+          spec: entry.spec,
+        });
+        const actualParams = verification.passed
+          ? extractQueryParamsFromEngineSource(readFileSync(entry.prepared.expectedPath, UTF8_ENCODING))
+          : [];
+        const metrics = computeParamMetrics(entry.prepared.expectedParams, actualParams);
+
+        modelResults[entry.fixtureIndex] = {
+          engine: entry.fixture.engine,
+          model: options.model,
+          passedGates: verification.passed,
+          paramRecall: metrics.recall,
+          paramPrecision: metrics.precision,
+          attempts: 1,
+          costUsd,
+          durationMs: Date.now() - entry.startedAt,
+        };
+      } catch {
+        modelResults[entry.fixtureIndex] = createFailedEvalResult(
+          entry.fixture.engine,
+          options.model,
+          entry.startedAt,
+          1,
+          costUsd,
+        );
+      }
+    }
+  } catch {
+    for (const entry of preparedCases) {
+      if (!modelResults[entry.fixtureIndex]) {
+        modelResults[entry.fixtureIndex] = createFailedEvalResult(
+          entry.fixture.engine,
+          options.model,
+          entry.startedAt,
+        );
+      }
+    }
+  } finally {
+    for (const entry of preparedCases) {
+      cleanupEvalWorktree(options.config.targetRepoPath, entry.prepared);
+    }
+  }
+
+  return modelResults.map((entry, index) => entry ?? createFailedEvalResult(options.fixtures[index]!.engine, options.model, Date.now()));
+}
+
 export async function runReplayEvals(options: {
   config: LoopConfig;
   models?: string[];
@@ -209,6 +452,8 @@ export async function runReplayEvals(options: {
   outputDir?: string;
   fetchImpl?: typeof fetch;
   verifyImpl?: typeof runVerificationGates;
+  batch?: boolean;
+  batchClient?: AnthropicBatchClient;
 }): Promise<string> {
   const models = options.models ?? [options.config.primaryModel, options.config.escalationModel];
   const fixtures = options.fixtures ?? REPLAY_EVAL_FIXTURES;
@@ -217,45 +462,25 @@ export async function runReplayEvals(options: {
   const results: EvalCaseResult[] = [];
 
   for (const model of models) {
+    if (options.batch) {
+      const batchModelResults = await runBatchEvalsForModel({
+        config: options.config,
+        model,
+        fixtures,
+        fetchImpl: options.fetchImpl,
+        verifyImpl: options.verifyImpl,
+        batchClient: options.batchClient,
+      });
+      results.push(...batchModelResults);
+      continue;
+    }
+
     for (const fixture of fixtures) {
-      const uniqueSuffix = `${fixture.engine}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const worktreeDir = join(tmpdir(), `${WORKTREE_PREFIX}${uniqueSuffix}`);
       const startedAt = Date.now();
-      let isolatedCacheDir: string | undefined;
-      let isolatedAuditDir: string | undefined;
-      let worktreeCreated = false;
+      let prepared: PreparedEvalWorktree | undefined;
 
       try {
-        isolatedCacheDir = mkdtempSync(join(tmpdir(), `${CACHE_PREFIX}${fixture.engine}-`));
-        isolatedAuditDir = mkdtempSync(join(tmpdir(), `${AUDIT_PREFIX}${fixture.engine}-`));
-
-        const addWorktree = spawnSync(
-          GIT_COMMAND,
-          ['worktree', 'add', '--detach', worktreeDir, 'HEAD'],
-          {
-            cwd: options.config.targetRepoPath,
-            encoding: UTF8_ENCODING,
-          },
-        );
-        if (addWorktree.status !== 0) {
-          throw new Error(`Failed to create eval worktree: ${addWorktree.stderr}`);
-        }
-        worktreeCreated = true;
-
-        const sourceNodeModules = join(options.config.targetRepoPath, NODE_MODULES_DIR_NAME);
-        if (existsSync(sourceNodeModules)) {
-          symlinkSync(sourceNodeModules, join(worktreeDir, NODE_MODULES_DIR_NAME), SYMLINK_DIR_TYPE);
-        }
-        const expectedPath = join(
-          worktreeDir,
-          NODES_DIR_NAME,
-          SEARCH_API_DIR_NAME,
-          ENGINES_DIR_NAME,
-          `${fixture.engine}${TYPESCRIPT_EXTENSION}`,
-        );
-        const expectedParams = extractQueryParamsFromEngineSource(readFileSync(expectedPath, UTF8_ENCODING));
-        rmSync(expectedPath);
-        stripEngineFromCatalog(worktreeDir, fixture.engine);
+        prepared = setupEvalWorktree(options.config.targetRepoPath, fixture);
 
         const audit = await runSyncLoop({
           config: {
@@ -263,9 +488,9 @@ export async function runReplayEvals(options: {
             loopEnabled: true,
             primaryModel: model,
             escalationModel: model,
-            targetRepoPath: worktreeDir,
-            cacheDir: isolatedCacheDir,
-            auditLogDir: isolatedAuditDir,
+            targetRepoPath: prepared.worktreeDir,
+            cacheDir: prepared.isolatedCacheDir,
+            auditLogDir: prepared.isolatedAuditDir,
           },
           targetEngine: fixture.engine,
           dryRun: true,
@@ -276,9 +501,9 @@ export async function runReplayEvals(options: {
 
         const actualParams =
           audit.status === STATUS_VERIFIED_DRY_RUN
-            ? extractQueryParamsFromEngineSource(readFileSync(expectedPath, UTF8_ENCODING))
+            ? extractQueryParamsFromEngineSource(readFileSync(prepared.expectedPath, UTF8_ENCODING))
             : [];
-        const metrics = computeParamMetrics(expectedParams, actualParams);
+        const metrics = computeParamMetrics(prepared.expectedParams, actualParams);
 
         results.push({
           engine: fixture.engine,
@@ -291,27 +516,10 @@ export async function runReplayEvals(options: {
           durationMs,
         });
       } catch {
-        results.push({
-          engine: fixture.engine,
-          model,
-          passedGates: false,
-          paramRecall: 0,
-          paramPrecision: 0,
-          attempts: 0,
-          costUsd: 0,
-          durationMs: Date.now() - startedAt,
-        });
+        results.push(createFailedEvalResult(fixture.engine, model, startedAt));
       } finally {
-        if (worktreeCreated) {
-          spawnSync(GIT_COMMAND, ['worktree', 'remove', '--force', worktreeDir], {
-            cwd: options.config.targetRepoPath,
-          });
-        }
-        if (isolatedCacheDir) {
-          rmSync(isolatedCacheDir, { recursive: true, force: true });
-        }
-        if (isolatedAuditDir) {
-          rmSync(isolatedAuditDir, { recursive: true, force: true });
+        if (prepared) {
+          cleanupEvalWorktree(options.config.targetRepoPath, prepared);
         }
       }
     }

@@ -14,6 +14,7 @@ const COMMAND_EVAL = 'eval';
 const FLAG_ENGINE = '--engine';
 const FLAG_ENGINE_EQUALS = '--engine=';
 const FLAG_DRY_RUN = '--dry-run';
+const FLAG_BATCH = '--batch';
 const FLAG_PREFIX = '--';
 const JSON_INDENT_SPACES = 2;
 const EXIT_CODE_FAILURE = 1;
@@ -24,16 +25,22 @@ export function parseCliArgs(argv: string[]): {
   command: string | undefined;
   targetEngine: string | undefined;
   dryRun: boolean;
+  batch: boolean;
 } {
   const command = argv[2];
   let targetEngine: string | undefined;
   let dryRun = false;
+  let batch = false;
 
   const optionArgs = argv.slice(3);
   for (let index = 0; index < optionArgs.length; index += 1) {
     const arg = optionArgs[index]!;
     if (arg === FLAG_DRY_RUN) {
       dryRun = true;
+      continue;
+    }
+    if (arg === FLAG_BATCH) {
+      batch = true;
       continue;
     }
     if (arg === FLAG_ENGINE) {
@@ -54,11 +61,11 @@ export function parseCliArgs(argv: string[]): {
     }
   }
 
-  return { command, targetEngine, dryRun };
+  return { command, targetEngine, dryRun, batch };
 }
 
 async function main(): Promise<void> {
-  const { command, targetEngine, dryRun } = parseCliArgs(process.argv);
+  const { command, targetEngine, dryRun, batch } = parseCliArgs(process.argv);
   const config = loadConfig();
 
   if (command === COMMAND_DETECT) {
@@ -82,12 +89,12 @@ async function main(): Promise<void> {
   }
 
   if (command === COMMAND_EVAL) {
-    const scorecardPath = await runReplayEvals({ config });
+    const scorecardPath = await runReplayEvals({ config, batch });
     console.log(scorecardPath);
     return;
   }
 
-  console.error('Usage: tsx src/cli.ts <detect|run|eval> [--engine <name>] [--dry-run]');
+  console.error('Usage: tsx src/cli.ts <detect|run|eval> [--engine <name>] [--dry-run] [--batch]');
   process.exitCode = EXIT_CODE_FAILURE;
 }
 

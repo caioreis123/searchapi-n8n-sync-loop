@@ -67,6 +67,8 @@ npm install
 | `LOOP_ENABLED` | `false` | Must be `'true'` to execute `run`. |
 | `LLM_PROVIDER` | `'openrouter'` | `'openrouter'` (CI/API) or `'claude-cli'` (local Claude Code subscription). |
 | `OPENROUTER_API_KEY` | `""` | Required for `run` and `eval` when `LLM_PROVIDER=openrouter`. |
+| `ANTHROPIC_API_KEY` | `""` | Required for `npm run eval -- --batch` via Anthropic Message Batches API. |
+| `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Base URL for Anthropic Batch API requests. |
 | `OPENROUTER_PRIMARY_MODEL` | `anthropic/claude-haiku-4.5` (or `haiku` for `claude-cli`) | Initial model used on attempt 1. |
 | `OPENROUTER_ESCALATION_MODEL` | `anthropic/claude-sonnet-4.5` (or `sonnet` for `claude-cli`) | Model used on repair retries. |
 | `MAX_COST_USD` | `0.50` | Per-run USD spend cap. |
@@ -92,11 +94,17 @@ LOOP_ENABLED=true FORK_REPO=your-user/n8n-nodes-searchapi npm run run
 # 4. Run replay evaluation suite across primary and escalation models
 OPENROUTER_API_KEY=... npm run eval
 LLM_PROVIDER=claude-cli npm run eval
+ANTHROPIC_API_KEY=... npm run eval -- --batch
 
 # 5. Run unit tests and TypeScript typecheck
 npm test
 npm run typecheck
 ```
+
+## Cost Optimization (Prefix Caching & Batch API)
+
+- **Shared Prefix Caching (`sharedContextPrompt`):** `buildGenerationPrompts` places the static instructions (`systemPrompt`) and the shared repository context (`nodes/SearchApi/engines/index.ts`, `nodes/SearchApi/shared/groups.ts`, `nodes/SearchApi/shared/actions.ts`, and `test/bing-pagination.test.mjs`, ~15k+ tokens—well above Anthropic's 1,024–4,096 token cache minimum) before the engine-specific `userPrompt`. `OpenRouterClient` and `AnthropicBatchClient` mark `sharedContextPrompt` with `cache_control: { type: 'ephemeral' }`, and `ClaudeCliClient` places it first in `stdin`, giving up to **90% input discount** on repair retries and across engines.
+- **Anthropic Batch API (`--batch`):** Running `ANTHROPIC_API_KEY=... npm run eval -- --batch` prepares each model's 5 eval worktrees up front and submits all 5 initial generation requests in a single `/v1/messages/batches` job. This stacks the **50% Batch API discount** with the **90% prompt cache read discount** before applying patches and running the 5 local verification gates per worktree.
 
 ## Eval Scorecard
 

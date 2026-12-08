@@ -12,7 +12,8 @@ import { detectDrift } from '../detector/drift.js';
 import { OpenRouterClient } from '../llm/openrouter.js';
 import { ClaudeCliClient } from '../llm/claude-cli.js';
 import type { LlmClient } from '../llm/types.js';
-import { buildGenerationPrompts, buildRepairPrompt } from '../llm/prompt.js';
+import { buildGenerationPrompts, buildRepairPrompt, type GenerationPrompts } from '../llm/prompt.js';
+import type { EngineSpec } from '../openapi/parse.js';
 import { applyGeneratedFiles, getAllowedFilePaths } from './apply.js';
 import { runVerificationGates, type GateResult } from './verify.js';
 import { openDraftPr } from '../handoff/pr.js';
@@ -141,6 +142,24 @@ function createLlmClient(config: LoopConfig, fetchImpl?: typeof fetch): LlmClien
   });
 }
 
+export function buildEnginePromptsForRepo(options: {
+  targetRepoPath: string;
+  spec: EngineSpec;
+  repoEngines: Map<string, RepoEngineInfo>;
+}): GenerationPrompts {
+  const currentFiles = selectCurrentEngineFiles(options.spec.engine, options.repoEngines, options.targetRepoPath);
+  const siblingFiles = selectSiblingFiles(options.spec.engine, options.repoEngines, options.targetRepoPath);
+  return buildGenerationPrompts({
+    spec: options.spec,
+    currentFiles,
+    siblingFiles,
+    indexTs: readFileSync(join(options.targetRepoPath, ENGINES_INDEX_PATH), UTF8_ENCODING),
+    groupsTs: readFileSync(join(options.targetRepoPath, GROUPS_CATALOG_PATH), UTF8_ENCODING),
+    actionsTs: readFileSync(join(options.targetRepoPath, ACTIONS_CATALOG_PATH), UTF8_ENCODING),
+    testExample: readFileSync(join(options.targetRepoPath, TEST_EXAMPLE_PATH), UTF8_ENCODING),
+  });
+}
+
 export async function runSyncLoop(options: {
   config: LoopConfig;
   targetEngine?: string;
@@ -188,16 +207,10 @@ export async function runSyncLoop(options: {
     throw new Error(`OpenAPI spec not found for engine "${selectedEngineName}".`);
   }
 
-  const currentFiles = selectCurrentEngineFiles(selectedEngineName, repoEngines, options.config.targetRepoPath);
-  const siblingFiles = selectSiblingFiles(selectedEngineName, repoEngines, options.config.targetRepoPath);
-  const basePrompts = buildGenerationPrompts({
+  const basePrompts = buildEnginePromptsForRepo({
+    targetRepoPath: options.config.targetRepoPath,
     spec: targetSpec,
-    currentFiles,
-    siblingFiles,
-    indexTs: readFileSync(join(options.config.targetRepoPath, ENGINES_INDEX_PATH), UTF8_ENCODING),
-    groupsTs: readFileSync(join(options.config.targetRepoPath, GROUPS_CATALOG_PATH), UTF8_ENCODING),
-    actionsTs: readFileSync(join(options.config.targetRepoPath, ACTIONS_CATALOG_PATH), UTF8_ENCODING),
-    testExample: readFileSync(join(options.config.targetRepoPath, TEST_EXAMPLE_PATH), UTF8_ENCODING),
+    repoEngines,
   });
 
   const client: LlmClient =
@@ -224,6 +237,7 @@ export async function runSyncLoop(options: {
       const response = await client.generateFiles({
         model,
         systemPrompt: basePrompts.systemPrompt,
+        sharedContextPrompt: basePrompts.sharedContextPrompt,
         userPrompt: currentUserPrompt,
       });
       modelsUsed.push(model);

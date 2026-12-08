@@ -375,6 +375,88 @@ test('runSyncLoop resets orphan files between retries and on aborted_gate_failur
   }
 });
 
+test('runSyncLoop passes sharedContextPrompt on initial attempt and repair retries', async () => {
+  const repoDir = createFakeTargetRepo();
+  const cacheDir = mkdtempSync(join(tmpdir(), 'loop-prefix-cache-'));
+  const auditLogDir = mkdtempSync(join(tmpdir(), 'loop-prefix-audit-'));
+  const capturedSystemBlocks: Array<unknown> = [];
+  let verifyAttempt = 0;
+
+  try {
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes('openapi/google_finance.yaml')) {
+        return new Response(
+          `openapi: 3.0.0\ninfo:\n  title: Google Finance\npaths:\n  /search:\n    get:\n      parameters:\n        - name: q\n          in: query\n          required: true\n          schema:\n            type: string\n`,
+          { status: 200 },
+        );
+      }
+      if (url.includes('searchapi.io/docs/')) {
+        return new Response('', { status: 200 });
+      }
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        model: string;
+        messages: Array<{ role: string; content: unknown }>;
+      };
+      capturedSystemBlocks.push(body.messages.find((message) => message.role === 'system')?.content);
+      return new Response(
+        JSON.stringify({
+          model: body.model,
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  summary: 'Add google_finance',
+                  riskFlags: [],
+                  files: [
+                    { path: 'nodes/SearchApi/engines/google_finance.ts', content: 'export const google_finance = {};' },
+                  ],
+                }),
+              },
+            },
+          ],
+          usage: { prompt_tokens: 100, completion_tokens: 50, cost: 0.005 },
+        }),
+        { status: 200 },
+      );
+    };
+
+    const config = loadConfig({
+      LOOP_ENABLED: 'true',
+      OPENROUTER_API_KEY: 'test-key',
+      TARGET_REPO_PATH: repoDir,
+      CACHE_DIR: cacheDir,
+      AUDIT_LOG_DIR: auditLogDir,
+      MAX_RETRIES: '1',
+    });
+
+    const audit = await runSyncLoop({
+      config,
+      targetEngine: 'google_finance',
+      dryRun: true,
+      fetchImpl: fakeFetch,
+      verifyImpl: () => {
+        verifyAttempt += 1;
+        return verifyAttempt === 1
+          ? { passed: false, gates: [{ name: 'lint', passed: false, output: 'lint failed' }], missingParams: [] }
+          : { passed: true, gates: [{ name: 'lint', passed: true, output: 'ok' }], missingParams: [] };
+      },
+    });
+
+    assert.equal(audit.status, 'verified_dry_run');
+    assert.equal(capturedSystemBlocks.length, 2);
+    assert.deepEqual(capturedSystemBlocks[0], capturedSystemBlocks[1]);
+    const blocks = capturedSystemBlocks[0] as Array<{ type: string; text: string; cache_control?: { type: string } }>;
+    assert.equal(blocks.length, 2);
+    assert.ok(blocks[1]?.text.includes('test/bing-pagination.test.mjs'));
+    assert.deepEqual(blocks[1]?.cache_control, { type: 'ephemeral' });
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(cacheDir, { recursive: true, force: true });
+    rmSync(auditLogDir, { recursive: true, force: true });
+  }
+});
+
 test('runSyncLoop includes current engine and test files and excludes self from siblings on parameterDrift', async () => {
   const repoDir = createFakeTargetRepo();
   const cacheDir = mkdtempSync(join(tmpdir(), 'loop-drift-cache-'));

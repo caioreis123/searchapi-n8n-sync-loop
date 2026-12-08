@@ -298,3 +298,32 @@ test('runSyncLoop works with ClaudeCliClient passed via llmClient and uses claud
     rmSync(auditLogDir, { recursive: true, force: true });
   }
 });
+
+test('ClaudeCliClient prepends sharedContextPrompt before userPrompt in stdin', async () => {
+  let capturedInput = '';
+  const client = new ClaudeCliClient({
+    maxCostUsd: TEST_MAX_COST_USD,
+    execImpl: (_command, _args, options) => {
+      capturedInput = options.input;
+      return {
+        status: 0,
+        stderr: '',
+        stdout: JSON.stringify({
+          is_error: false,
+          result: JSON.stringify({ summary: 'ok', riskFlags: [], files: [] }),
+          total_cost_usd: 0.002,
+          usage: { input_tokens: 100, cache_read_input_tokens: 80, output_tokens: 20 },
+        }),
+      };
+    },
+  });
+
+  await client.generateFiles({
+    model: 'haiku',
+    systemPrompt: 'sys',
+    sharedContextPrompt: 'shared-prefix',
+    userPrompt: 'target-user',
+  });
+
+  assert.equal(capturedInput, 'shared-prefix\n\ntarget-user');
+});

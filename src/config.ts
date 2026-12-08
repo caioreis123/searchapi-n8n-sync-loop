@@ -5,6 +5,7 @@ export const LLM_PROVIDER_CLAUDE_CLI = 'claude-cli';
 export type LlmProvider = typeof LLM_PROVIDER_OPENROUTER | typeof LLM_PROVIDER_CLAUDE_CLI;
 export const DEFAULT_LLM_PROVIDER: LlmProvider = LLM_PROVIDER_OPENROUTER;
 export const DEFAULT_OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
+export const DEFAULT_ANTHROPIC_BASE_URL = 'https://api.anthropic.com';
 export const DEFAULT_PRIMARY_MODEL = 'anthropic/claude-haiku-4.5';
 export const DEFAULT_ESCALATION_MODEL = 'anthropic/claude-sonnet-4.5';
 export const DEFAULT_CLAUDE_PRIMARY_MODEL = 'haiku';
@@ -32,6 +33,8 @@ export interface LoopConfig {
   llmProvider: LlmProvider;
   openRouterApiKey: string;
   openRouterBaseUrl: string;
+  anthropicApiKey: string;
+  anthropicBaseUrl: string;
   primaryModel: string;
   escalationModel: string;
   maxCostUsd: number;
@@ -82,6 +85,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     llmProvider,
     openRouterApiKey: env.OPENROUTER_API_KEY ?? '',
     openRouterBaseUrl: env.OPENROUTER_BASE_URL ?? DEFAULT_OPENROUTER_BASE_URL,
+    anthropicApiKey: env.ANTHROPIC_API_KEY ?? '',
+    anthropicBaseUrl: env.ANTHROPIC_BASE_URL ?? DEFAULT_ANTHROPIC_BASE_URL,
     primaryModel: env.OPENROUTER_PRIMARY_MODEL || defaultPrimaryModel,
     escalationModel: env.OPENROUTER_ESCALATION_MODEL || defaultEscalationModel,
     maxCostUsd: parseMaxCostUsd(env.MAX_COST_USD),
