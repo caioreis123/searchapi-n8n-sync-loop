@@ -40,7 +40,8 @@ Most of the work—discovering engines, caching OpenAPI specs, sanitizing descri
 | Control | Env Var | Default | Behavior |
 |---|---|---|---|
 | **Kill Switch** | `LOOP_ENABLED` | `false` | Aborts `run` immediately before any network or LLM call unless set to `'true'`. |
-| **Hard Budget Cap** | `MAX_COST_USD` | `0.50` | Aborts before issuing an LLM request once `spentUsd >= maxCostUsd`. |
+| **Hard Budget Cap** | `MAX_COST_USD` | `0.50` | Aborts before issuing an LLM request (and immediately after any response) once `spentUsd >= effectiveCapUsd`. |
+| **10× Cost Spike Cap & Alerting** | `COST_SPIKE_MULTIPLIER`, `BASELINE_COST_USD`, `COST_ALERT_WEBHOOK_URL` | `10`× baseline, `""` | Caps the run at `min(MAX_COST_USD, multiplier × median baseline)`, aborts on breach, emits a GitHub Actions `::error::` annotation, records `costAlert` in `audit-logs/*.json`, and sends a Slack/Discord webhook alert. |
 | **Scope Cap** | — | `1` engine / run | Processes at most one missing or drifted engine per execution. |
 | **Retry Cap** | `MAX_RETRIES` | `2` | Maximum 3 total attempts (1 primary + 2 escalated repair passes). |
 | **Fork-Only PRs** | `FORK_REPO` | `""` | Refuses to open a PR if `FORK_REPO` is unset; never targets upstream directly. |
@@ -72,6 +73,9 @@ npm install
 | `OPENROUTER_PRIMARY_MODEL` | `anthropic/claude-haiku-4.5` (or `haiku` for `claude-cli`) | Initial model used on attempt 1. |
 | `OPENROUTER_ESCALATION_MODEL` | `anthropic/claude-sonnet-4.5` (or `sonnet` for `claude-cli`) | Model used on repair retries. |
 | `MAX_COST_USD` | `0.50` | Per-run USD spend cap. |
+| `COST_SPIKE_MULTIPLIER` | `10` | Multiplier applied to the historical median baseline cost to compute the spike cap (`> 0`). |
+| `BASELINE_COST_USD` | `undefined` | Optional fallback baseline cost (USD, `> 0`) when `audit-logs/` has no qualifying history yet. |
+| `COST_ALERT_WEBHOOK_URL` | `""` | Optional Slack or Discord incoming webhook URL for cost-guard breach alerts. |
 | `MAX_RETRIES` | `2` | Repair attempts after initial gate failure. |
 | `TARGET_REPO_PATH` | `/Users/caio.reis/caito/n8n-nodes-searchapi` | Local checkout of the target fork. |
 | `FORK_REPO` | `""` | GitHub `owner/repo` fork for Draft PR creation. |
@@ -101,10 +105,15 @@ npm test
 npm run typecheck
 ```
 
-## Cost Optimization (Prefix Caching & Batch API)
+## Cost Optimization
 
-- **Shared Prefix Caching (`sharedContextPrompt`):** `buildGenerationPrompts` places the static instructions (`systemPrompt`) and the shared repository context (`nodes/SearchApi/engines/index.ts`, `nodes/SearchApi/shared/groups.ts`, `nodes/SearchApi/shared/actions.ts`, and `test/bing-pagination.test.mjs`, ~15k+ tokens—well above Anthropic's 1,024–4,096 token cache minimum) before the engine-specific `userPrompt`. `OpenRouterClient` and `AnthropicBatchClient` mark `sharedContextPrompt` with `cache_control: { type: 'ephemeral' }`, and `ClaudeCliClient` places it first in `stdin`, giving up to **90% input discount** on repair retries and across engines.
-- **Anthropic Batch API (`--batch`):** Running `ANTHROPIC_API_KEY=... npm run eval -- --batch` prepares each model's 5 eval worktrees up front and submits all 5 initial generation requests in a single `/v1/messages/batches` job. This stacks the **50% Batch API discount** with the **90% prompt cache read discount** before applying patches and running the 5 local verification gates per worktree.
+The loop applies five cost-control principles across local runs, evals, and CI:
+
+1. **Static Prefix Cache (`sharedContextPrompt`):** `buildGenerationPrompts` places the static instructions (`systemPrompt`) and the shared repository context (`nodes/SearchApi/engines/index.ts`, `nodes/SearchApi/shared/groups.ts`, `nodes/SearchApi/shared/actions.ts`, and `test/bing-pagination.test.mjs`, ~15k+ tokens—well above Anthropic's 1,024–4,096 token cache minimum) before the engine-specific `userPrompt`. `OpenRouterClient` and `AnthropicBatchClient` mark `sharedContextPrompt` with `cache_control: { type: 'ephemeral' }`, and `ClaudeCliClient` places it first in `stdin`, giving up to **90% input discount** on repair retries and across engines.
+2. **Model Tiering (`haiku` → `sonnet`):** Attempt 1 always runs on the primary model (`anthropic/claude-haiku-4.5` or `haiku`) and escalates to `anthropic/claude-sonnet-4.5` (or `sonnet`) only when a deterministic verification gate fails.
+3. **Subscription vs. API (`LLM_PROVIDER`):** Local development and evals run through `ClaudeCliClient` (`LLM_PROVIDER=claude-cli`) on your local Claude Code subscription with `$0` API spend, while CI uses `OpenRouterClient` (`LLM_PROVIDER=openrouter`).
+4. **Anthropic Batch API (`--batch`):** Running `ANTHROPIC_API_KEY=... npm run eval -- --batch` prepares each model's 5 eval worktrees up front and submits all 5 initial generation requests in a single `/v1/messages/batches` job. This stacks the **50% Batch API discount** with the **90% prompt cache read discount** before applying patches and running the 5 local verification gates per worktree.
+5. **10× Baseline Cost Spike Cap & Alerting (`src/runner/cost-guard.ts`):** Before each run, `computeBaselineCostUsd` computes the median `totalCostUsd` across the last 20 qualifying runs (`pr_opened` or `verified_dry_run`) in `audit-logs/` (or falls back to `BASELINE_COST_USD`). `resolveEffectiveCostCap` caps the run at `min(MAX_COST_USD, COST_SPIKE_MULTIPLIER × baseline)` (`10×` by default) and checks spend immediately after every LLM response; on breach, it resets the target repo, logs a `::error title=Cost Guard Alert::` GitHub Actions annotation, posts a Slack/Discord JSON alert to `COST_ALERT_WEBHOOK_URL`, and writes `costAlert` into `audit-logs/<runId>.json` without opening a PR.
 
 ## Eval Scorecard
 

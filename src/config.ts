@@ -11,6 +11,7 @@ export const DEFAULT_ESCALATION_MODEL = 'anthropic/claude-sonnet-4.5';
 export const DEFAULT_CLAUDE_PRIMARY_MODEL = 'haiku';
 export const DEFAULT_CLAUDE_ESCALATION_MODEL = 'sonnet';
 export const DEFAULT_MAX_COST_USD = 0.5;
+export const DEFAULT_COST_SPIKE_MULTIPLIER = 10;
 export const DEFAULT_MAX_RETRIES = 2;
 export const DEFAULT_TARGET_REPO_PATH = '/Users/caio.reis/caito/n8n-nodes-searchapi';
 export const DEFAULT_CACHE_DIR = resolve(process.cwd(), '.cache');
@@ -38,6 +39,9 @@ export interface LoopConfig {
   primaryModel: string;
   escalationModel: string;
   maxCostUsd: number;
+  costSpikeMultiplier: number;
+  baselineCostUsd: number | undefined;
+  costAlertWebhookUrl: string;
   maxRetries: number;
   targetRepoPath: string;
   forkRepo: string;
@@ -57,6 +61,24 @@ function parseMaxCostUsd(rawValue: string | undefined): number {
   const parsedValue = Number(rawValue);
   if (!Number.isFinite(parsedValue) || parsedValue < 0) {
     throw new Error(`Invalid MAX_COST_USD value "${rawValue}": expected a finite number >= 0.`);
+  }
+  return parsedValue;
+}
+
+function parseCostSpikeMultiplier(rawValue: string | undefined): number {
+  if (rawValue === undefined || rawValue.trim() === '') return DEFAULT_COST_SPIKE_MULTIPLIER;
+  const parsedValue = Number(rawValue);
+  if (!Number.isFinite(parsedValue) || parsedValue <= 0) {
+    throw new Error(`Invalid COST_SPIKE_MULTIPLIER value "${rawValue}": expected a finite number > 0.`);
+  }
+  return parsedValue;
+}
+
+function parseOptionalBaselineCostUsd(rawValue: string | undefined): number | undefined {
+  if (rawValue === undefined || rawValue.trim() === '') return undefined;
+  const parsedValue = Number(rawValue);
+  if (!Number.isFinite(parsedValue) || parsedValue <= 0) {
+    throw new Error(`Invalid BASELINE_COST_USD value "${rawValue}": expected a finite number > 0.`);
   }
   return parsedValue;
 }
@@ -90,6 +112,9 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     primaryModel: env.OPENROUTER_PRIMARY_MODEL || defaultPrimaryModel,
     escalationModel: env.OPENROUTER_ESCALATION_MODEL || defaultEscalationModel,
     maxCostUsd: parseMaxCostUsd(env.MAX_COST_USD),
+    costSpikeMultiplier: parseCostSpikeMultiplier(env.COST_SPIKE_MULTIPLIER),
+    baselineCostUsd: parseOptionalBaselineCostUsd(env.BASELINE_COST_USD),
+    costAlertWebhookUrl: env.COST_ALERT_WEBHOOK_URL?.trim() ?? '',
     maxRetries: Math.floor(parsePositiveNumber(env.MAX_RETRIES, DEFAULT_MAX_RETRIES)),
     targetRepoPath: env.TARGET_REPO_PATH ?? DEFAULT_TARGET_REPO_PATH,
     forkRepo: env.FORK_REPO ?? '',

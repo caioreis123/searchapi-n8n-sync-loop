@@ -10,6 +10,9 @@ test('loadConfig defaults loopEnabled to false and sets safe defaults', () => {
   assert.equal(config.primaryModel, 'anthropic/claude-haiku-4.5');
   assert.equal(config.escalationModel, 'anthropic/claude-sonnet-4.5');
   assert.equal(config.maxCostUsd, 0.5);
+  assert.equal(config.costSpikeMultiplier, 10);
+  assert.equal(config.baselineCostUsd, undefined);
+  assert.equal(config.costAlertWebhookUrl, '');
   assert.equal(config.maxRetries, 2);
   assert.equal(config.anthropicApiKey, '');
   assert.equal(config.anthropicBaseUrl, 'https://api.anthropic.com');
@@ -40,6 +43,27 @@ test('loadConfig accepts MAX_COST_USD=0 and rejects invalid or negative MAX_COST
   assert.throws(() => loadConfig({ MAX_COST_USD: '-0.1' }), /Invalid MAX_COST_USD/);
   assert.throws(() => loadConfig({ MAX_COST_USD: 'not-a-number' }), /Invalid MAX_COST_USD/);
   assert.throws(() => loadConfig({ MAX_COST_USD: 'Infinity' }), /Invalid MAX_COST_USD/);
+});
+
+test('loadConfig parses COST_SPIKE_MULTIPLIER, BASELINE_COST_USD, and COST_ALERT_WEBHOOK_URL and rejects invalid values', () => {
+  const customConfig = loadConfig({
+    COST_SPIKE_MULTIPLIER: '5',
+    BASELINE_COST_USD: '0.025',
+    COST_ALERT_WEBHOOK_URL: ' https://hooks.slack.com/services/A/B/C ',
+  });
+  assert.equal(customConfig.costSpikeMultiplier, 5);
+  assert.equal(customConfig.baselineCostUsd, 0.025);
+  assert.equal(customConfig.costAlertWebhookUrl, 'https://hooks.slack.com/services/A/B/C');
+
+  assert.throws(() => loadConfig({ COST_SPIKE_MULTIPLIER: '0' }), /Invalid COST_SPIKE_MULTIPLIER/);
+  assert.throws(() => loadConfig({ COST_SPIKE_MULTIPLIER: '-2' }), /Invalid COST_SPIKE_MULTIPLIER/);
+  assert.throws(() => loadConfig({ COST_SPIKE_MULTIPLIER: 'abc' }), /Invalid COST_SPIKE_MULTIPLIER/);
+  assert.throws(() => loadConfig({ COST_SPIKE_MULTIPLIER: 'Infinity' }), /Invalid COST_SPIKE_MULTIPLIER/);
+
+  assert.throws(() => loadConfig({ BASELINE_COST_USD: '0' }), /Invalid BASELINE_COST_USD/);
+  assert.throws(() => loadConfig({ BASELINE_COST_USD: '-0.01' }), /Invalid BASELINE_COST_USD/);
+  assert.throws(() => loadConfig({ BASELINE_COST_USD: 'nan' }), /Invalid BASELINE_COST_USD/);
+  assert.throws(() => loadConfig({ BASELINE_COST_USD: 'Infinity' }), /Invalid BASELINE_COST_USD/);
 });
 
 test('assertLoopEnabled throws when LOOP_ENABLED is not true', () => {

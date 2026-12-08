@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { dirname, join } from 'node:path';
 import {
   assertLoopEnabled,
+  assertWithinBudget,
   BudgetExceededError,
   LLM_PROVIDER_CLAUDE_CLI,
   type LoopConfig,
@@ -15,6 +16,12 @@ import type { LlmClient } from '../llm/types.js';
 import { buildGenerationPrompts, buildRepairPrompt, type GenerationPrompts } from '../llm/prompt.js';
 import type { EngineSpec } from '../openapi/parse.js';
 import { applyGeneratedFiles, getAllowedFilePaths } from './apply.js';
+import {
+  computeBaselineCostUsd,
+  emitCostAlert,
+  resolveEffectiveCostCap,
+  type CostAlert,
+} from './cost-guard.js';
 import { runVerificationGates, type GateResult } from './verify.js';
 import { openDraftPr } from '../handoff/pr.js';
 
@@ -42,6 +49,7 @@ export interface LoopRunAudit {
   totalCostUsd: number;
   gates: GateResult[];
   prUrl?: string;
+  costAlert?: CostAlert;
 }
 
 function writeAuditLog(auditLogDir: string, audit: LoopRunAudit): void {
@@ -130,14 +138,14 @@ function formatGateFailures(gates: GateResult[]): string {
     .join('\n\n');
 }
 
-function createLlmClient(config: LoopConfig, fetchImpl?: typeof fetch): LlmClient {
+function createLlmClient(config: LoopConfig, effectiveCapUsd: number, fetchImpl?: typeof fetch): LlmClient {
   if (config.llmProvider === LLM_PROVIDER_CLAUDE_CLI) {
-    return new ClaudeCliClient({ maxCostUsd: config.maxCostUsd });
+    return new ClaudeCliClient({ maxCostUsd: effectiveCapUsd });
   }
   return new OpenRouterClient({
     apiKey: config.openRouterApiKey,
     baseUrl: config.openRouterBaseUrl,
-    maxCostUsd: config.maxCostUsd,
+    maxCostUsd: effectiveCapUsd,
     fetchImpl,
   });
 }
@@ -169,6 +177,7 @@ export async function runSyncLoop(options: {
   openRouterClient?: OpenRouterClient;
   verifyImpl?: typeof runVerificationGates;
   openPrImpl?: typeof openDraftPr;
+  logError?: (line: string) => void;
 }): Promise<LoopRunAudit> {
   assertLoopEnabled(options.config);
 
@@ -213,10 +222,20 @@ export async function runSyncLoop(options: {
     repoEngines,
   });
 
+  const baselineCostUsd = computeBaselineCostUsd(
+    options.config.auditLogDir,
+    options.config.baselineCostUsd,
+  );
+  const { effectiveCapUsd, reason: costCapReason } = resolveEffectiveCostCap({
+    maxCostUsd: options.config.maxCostUsd,
+    baselineCostUsd,
+    costSpikeMultiplier: options.config.costSpikeMultiplier,
+  });
+
   const client: LlmClient =
     options.llmClient ??
     options.openRouterClient ??
-    createLlmClient(options.config, options.fetchImpl);
+    createLlmClient(options.config, effectiveCapUsd, options.fetchImpl);
   const verifyFn = options.verifyImpl ?? runVerificationGates;
   const openPrFn = options.openPrImpl ?? openDraftPr;
 
@@ -233,6 +252,7 @@ export async function runSyncLoop(options: {
   try {
     for (let attempt = 0; attempt < totalAttempts; attempt += 1) {
       const model = attempt === 0 ? options.config.primaryModel : options.config.escalationModel;
+      assertWithinBudget(client.totalSpentUsd, effectiveCapUsd);
 
       const response = await client.generateFiles({
         model,
@@ -243,6 +263,7 @@ export async function runSyncLoop(options: {
       modelsUsed.push(model);
       completedAttempts += 1;
       totalTokens += response.usage.promptTokens + response.usage.completionTokens;
+      assertWithinBudget(client.totalSpentUsd, effectiveCapUsd);
       lastSummary = response.parsed.summary;
       lastRiskFlags = response.parsed.riskFlags;
 
@@ -319,6 +340,23 @@ export async function runSyncLoop(options: {
   } catch (error) {
     restoreSnapshot(options.config.targetRepoPath, initialSnapshot);
     if (isBudgetExceededError(error)) {
+      const costAlert: CostAlert = {
+        reason: costCapReason,
+        runId,
+        targetEngine: selectedEngineName,
+        spentUsd: client.totalSpentUsd,
+        effectiveCapUsd,
+        maxCostUsd: options.config.maxCostUsd,
+        baselineCostUsd,
+        multiplier: options.config.costSpikeMultiplier,
+        modelsUsed,
+        timestamp: new Date().toISOString(),
+      };
+      await emitCostAlert(costAlert, {
+        webhookUrl: options.config.costAlertWebhookUrl,
+        fetchImpl: options.fetchImpl,
+        logError: options.logError,
+      });
       const budgetAudit: LoopRunAudit = {
         runId,
         timestamp,
@@ -329,6 +367,7 @@ export async function runSyncLoop(options: {
         totalTokens,
         totalCostUsd: client.totalSpentUsd,
         gates: lastGates,
+        costAlert,
       };
       writeAuditLog(options.config.auditLogDir, budgetAudit);
       return budgetAudit;
