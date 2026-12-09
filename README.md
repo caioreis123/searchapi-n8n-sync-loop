@@ -130,35 +130,35 @@ Each fixture is stripped from a detached git worktree, regenerated in `--dry-run
 
 ### Live Benchmark Results (`SearchApi/n8n-nodes-searchapi@9c6642e`, `LLM_PROVIDER=claude-cli`)
 
-#### v2 (After Prefix Caching + Strict JSON Schema + Deterministic Catalog Patching, `bbe07b0`)
+#### v3 (Deterministic Engine Emitter + AST Drift Patcher + Zero-LLM Test Generator, `47f8339`)
 
 | Model | Engine | Gates Passed | Param Recall | Param Precision | Attempts | Cost (USD) | Duration (ms) |
 |---|---|---|---:|---:|---:|---:|---:|
-| `haiku` | `google_ai_overview` | PASS | 50% | 100% | 1 | $0.0077 | 32398 |
-| `haiku` | `google_news` | PASS | 94% | 100% | 3 | $0.0417 | 184764 |
-| `haiku` | `google_jobs` | FAIL | 0% | 0% | 3 | $0.0333 | 146930 |
-| `haiku` | `redfin_search` | FAIL | 0% | 0% | 3 | $0.0385 | 194421 |
-| `haiku` | `youtube_comments` | PASS | 100% | 100% | 2 | $0.0169 | 76312 |
-| `sonnet` | `google_ai_overview` | PASS | 50% | 100% | 1 | $0.1457 | 30951 |
-| `sonnet` | `google_news` | PASS | 94% | 100% | 1 | $0.1910 | 55508 |
-| `sonnet` | `google_jobs` | PASS | 86% | 75% | 2 | $0.3281 | 74205 |
-| `sonnet` | `redfin_search` | PASS | 100% | 100% | 2 | $0.3551 | 95762 |
-| `sonnet` | `youtube_comments` | PASS | 100% | 100% | 2 | $0.2710 | 70688 |
+| `haiku` | `google_ai_overview` | PASS | 50% | 100% | 1 | $0.0023 | 14774 |
+| `haiku` | `google_news` | PASS | 94% | 100% | 1 | $0.0045 | 30350 |
+| `haiku` | `google_jobs` | PASS | 86% | 75% | 1 | $0.0030 | 19806 |
+| `haiku` | `redfin_search` | PASS | 100% | 100% | 1 | $0.0067 | 43430 |
+| `haiku` | `youtube_comments` | PASS | 100% | 100% | 1 | $0.0024 | 16664 |
+| `sonnet` | `google_ai_overview` | PASS | 50% | 100% | 1 | $0.0372 | 10204 |
+| `sonnet` | `google_news` | PASS | 94% | 100% | 1 | $0.0560 | 22030 |
+| `sonnet` | `google_jobs` | PASS | 86% | 75% | 1 | $0.0395 | 14551 |
+| `sonnet` | `redfin_search` | PASS | 100% | 100% | 1 | $0.0804 | 30630 |
+| `sonnet` | `youtube_comments` | PASS | 100% | 100% | 1 | $0.0330 | 10921 |
 
-#### Before vs. After Optimization Impact (v1 `3fa041d` -> v2 `bbe07b0`)
+#### Architecture Evolution: v1 -> v2 -> v3
 
-| Metric | v1 (Before) | v2 (After) | Delta |
-|---|---:|---:|---:|
-| `haiku` gate pass rate | `2/5` (40%) | `3/5` (60%) | `+20 pp` (`google_news` now passes on `haiku`) |
-| `haiku` total cost (5 engines) | `$0.1694` | `$0.1381` | `-18.5%` |
-| `sonnet` gate pass rate | `5/5` (100%) | `5/5` (100%) | unchanged |
-| `sonnet` total cost (5 engines) | `$1.8095` (`$0.3619` avg) | `$1.2909` (`$0.2582` avg) | `-28.7%` (`google_news` `-69.4%`) |
-| `sonnet` total duration (5 engines) | `589.8s` | `327.1s` | `-44.5%` |
-| Full 10-run eval wall-clock | `22m 56s` | `16m 04s` | `-29.9%` |
+| Metric | v1 (Full-file LLM) | v2 (Prefix cache + Catalog patcher) | v3 (Deterministic emitter + Zero-LLM tests) | v1 -> v3 Delta |
+|---|---:|---:|---:|---:|
+| `haiku` gate pass rate | `2/5` (40%) | `3/5` (60%) | **`5/5` (100%, all attempt 1)** | **`+60 pp`** |
+| `haiku` total cost (5 engines) | `$0.1694` | `$0.1381` | **`$0.0189` (`$0.0038` avg)** | **`-88.8%`** |
+| `sonnet` gate pass rate | `5/5` (100%) | `5/5` (100%) | **`5/5` (100%, all attempt 1)** | unchanged (0 retries) |
+| `sonnet` total cost (5 engines) | `$1.8095` (`$0.3619` avg) | `$1.2909` (`$0.2582` avg) | **`$0.2461` (`$0.0492` avg)** | **`-86.4%`** |
+| `sonnet` total duration (5 engines) | `589.8s` | `327.1s` | **`88.3s`** | **`-85.0%`** |
+| Full 10-run eval wall-clock | `22m 56s` | `16m 04s` | **`3m 36s`** | **`-84.3%`** |
 
 **What the numbers show:**
-- **Evals acted on:** Moving static repo files into `sharedContextPrompt` and replacing full-file catalog re-emission with strict JSON Schema + `patchCatalogFiles` increased `haiku` pass rate from `40%` to `60%`, cut `sonnet` spend by `28.7%`, and cut `sonnet` latency by `44.5%`.
-- **Why two-tier routing works:** Attempt 1 on `haiku` now resolves `3/5` replay engines (and live drift updates like `google_ai_mode` at `$0.0080`) for **5×–19× less**, while hard verification gates catch the remaining `2/5` (`google_jobs`, `redfin_search`) and escalate them to `sonnet` with zero silent failures.
+- **Evals acted on:** Pushing all syntax, OpenAPI types/enums/routing, 20 `n8n-node lint` rules, catalog patching, and `test/<engine>.test.mjs` generation into deterministic TypeScript reduced the LLM's job to a tiny semantic layout plan (`ENGINE_PLAN_SCHEMA`). `haiku` jumped from `40%` to **`100%` on attempt 1** at **`$0.0038` per engine**—**95× cheaper** than v1 `sonnet` (`$0.3619`).
+- **Projected cost for full backlog:** Syncing all `298` missing SearchApi engines on `haiku` drops from `~$108` (v1 `sonnet`) to **`~$1.13` total**.
 - **Why `google_ai_overview` is `50%` recall and `google_jobs` is `86% / 75%`:** Both expose real drift between `searchapi.io/openapi/*.yaml` and the hand-authored repo files (`google_ai_overview.ts` has `link` absent from `google_ai_overview.yaml`; `google_jobs.yaml` has `latitude`/`longitude` absent from `google_jobs.ts`, while `google_jobs.ts` has `google_domain` absent from `google_jobs.yaml`).
 
 ### Live Drift Scan Snapshot (`npm run detect`, `$0.00` LLM cost)
