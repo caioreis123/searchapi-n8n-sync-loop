@@ -38,6 +38,7 @@ import {
   resolveEffectiveCostCap,
   type CostAlert,
 } from './cost-guard.js';
+import { appendCostLedgerEntry, writeCostHistoryMarkdown } from './cost-ledger.js';
 import { runVerificationGates, type GateResult } from './verify.js';
 import { openDraftPr } from '../handoff/pr.js';
 
@@ -57,6 +58,7 @@ const TEST_EXTENSION = '.test.mjs';
 const MODE_PLAN: LlmGenerationMode = 'plan';
 const MODE_PATCH: LlmGenerationMode = 'patch';
 const BUDGET_CAP_ERROR_PREFIX = 'Budget cap exceeded';
+const COST_LEDGER_FILENAME = 'cost-ledger.jsonl';
 
 export interface LoopRunAudit {
   runId: string;
@@ -75,6 +77,16 @@ export interface LoopRunAudit {
 function writeAuditLog(auditLogDir: string, audit: LoopRunAudit): void {
   mkdirSync(auditLogDir, { recursive: true });
   writeFileSync(join(auditLogDir, `${audit.runId}.json`), JSON.stringify(audit, null, JSON_INDENT_SPACES), UTF8_ENCODING);
+}
+
+function recordRunAudit(config: LoopConfig, audit: LoopRunAudit): void {
+  writeAuditLog(config.auditLogDir, audit);
+  if (audit.targetEngine !== null) {
+    appendCostLedgerEntry(config.costLedgerPath, audit);
+    if (config.costLedgerPath.endsWith(COST_LEDGER_FILENAME)) {
+      writeCostHistoryMarkdown(config.costLedgerPath);
+    }
+  }
 }
 
 function selectCurrentEngineFiles(
@@ -254,7 +266,7 @@ export async function runSyncLoop(options: {
       totalCostUsd: 0,
       gates: [],
     };
-    writeAuditLog(options.config.auditLogDir, noDriftAudit);
+    recordRunAudit(options.config, noDriftAudit);
     return noDriftAudit;
   }
 
@@ -300,6 +312,7 @@ export async function runSyncLoop(options: {
   const baselineCostUsd = computeBaselineCostUsd(
     options.config.auditLogDir,
     options.config.baselineCostUsd,
+    options.config.costLedgerPath,
   );
   const { effectiveCapUsd, reason: costCapReason } = resolveEffectiveCostCap({
     maxCostUsd: options.config.maxCostUsd,
@@ -493,7 +506,7 @@ export async function runSyncLoop(options: {
           gates: lastGates,
           ...(prUrl ? { prUrl } : {}),
         };
-        writeAuditLog(options.config.auditLogDir, successAudit);
+        recordRunAudit(options.config, successAudit);
         return successAudit;
       }
 
@@ -534,7 +547,7 @@ export async function runSyncLoop(options: {
       totalCostUsd: client.totalSpentUsd,
       gates: lastGates,
     };
-    writeAuditLog(options.config.auditLogDir, failedAudit);
+    recordRunAudit(options.config, failedAudit);
     return failedAudit;
   } catch (error) {
     restoreSnapshot(options.config.targetRepoPath, initialSnapshot);
@@ -568,7 +581,7 @@ export async function runSyncLoop(options: {
         gates: lastGates,
         costAlert,
       };
-      writeAuditLog(options.config.auditLogDir, budgetAudit);
+      recordRunAudit(options.config, budgetAudit);
       return budgetAudit;
     }
     throw error;

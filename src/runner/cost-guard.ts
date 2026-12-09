@@ -1,15 +1,15 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import {
+  computeMedian,
+  isQualifyingCostEntry,
+  MAX_BASELINE_HISTORY_RUNS,
+  readCostLedgerEntries,
+  sortEntriesNewestFirst,
+} from './cost-ledger.js';
 
 const JSON_EXTENSION = '.json';
 const UTF8_ENCODING = 'utf8';
-const MAX_BASELINE_HISTORY_RUNS = 20;
-const HALF_DIVISOR = 2;
-const EVEN_MODULO = 2;
-const INDEX_OFFSET_ONE = 1;
-const STATUS_PR_OPENED = 'pr_opened';
-const STATUS_VERIFIED_DRY_RUN = 'verified_dry_run';
-const QUALIFYING_STATUSES = new Set<string>([STATUS_PR_OPENED, STATUS_VERIFIED_DRY_RUN]);
 const REASON_COST_SPIKE_10X = 'cost_spike_10x';
 const REASON_MAX_COST_CAP = 'max_cost_cap';
 const GITHUB_ERROR_ANNOTATION_PREFIX = '::error title=Cost Guard Alert::';
@@ -52,38 +52,36 @@ function parseQualifyingAuditEntry(auditLogDir: string, fileName: string): Quali
     if (!parsed || typeof parsed !== 'object') {
       return null;
     }
-    if (typeof parsed.status !== 'string' || !QUALIFYING_STATUSES.has(parsed.status)) {
-      return null;
-    }
-    if (
-      typeof parsed.totalCostUsd !== 'number' ||
-      !Number.isFinite(parsed.totalCostUsd) ||
-      parsed.totalCostUsd <= 0
-    ) {
+    if (!isQualifyingCostEntry(parsed.status, parsed.totalCostUsd)) {
       return null;
     }
     const parsedTimestampMs = typeof parsed.timestamp === 'string' ? Date.parse(parsed.timestamp) : Number.NaN;
     return {
       fileName,
       timestampMs: Number.isFinite(parsedTimestampMs) ? parsedTimestampMs : Number.NEGATIVE_INFINITY,
-      totalCostUsd: parsed.totalCostUsd,
+      totalCostUsd: parsed.totalCostUsd as number,
     };
   } catch {
     return null;
   }
 }
 
-function computeMedian(values: number[]): number {
-  const sortedValues = [...values].sort((leftValue, rightValue) => leftValue - rightValue);
-  const count = sortedValues.length;
-  const middleIndex = Math.floor(count / HALF_DIVISOR);
-  if (count % EVEN_MODULO === INDEX_OFFSET_ONE) {
-    return sortedValues[middleIndex]!;
+export function computeBaselineCostUsd(
+  auditLogDir: string,
+  fallbackBaselineUsd?: number,
+  costLedgerPath?: string,
+): number | null {
+  if (costLedgerPath) {
+    const ledgerEntries = readCostLedgerEntries(costLedgerPath);
+    const qualifyingLedgerCosts = sortEntriesNewestFirst(ledgerEntries)
+      .filter((entry) => isQualifyingCostEntry(entry.status, entry.totalCostUsd))
+      .slice(0, MAX_BASELINE_HISTORY_RUNS)
+      .map((entry) => entry.totalCostUsd);
+    if (qualifyingLedgerCosts.length > 0) {
+      return computeMedian(qualifyingLedgerCosts);
+    }
   }
-  return (sortedValues[middleIndex - INDEX_OFFSET_ONE]! + sortedValues[middleIndex]!) / HALF_DIVISOR;
-}
 
-export function computeBaselineCostUsd(auditLogDir: string, fallbackBaselineUsd?: number): number | null {
   if (!existsSync(auditLogDir)) {
     return fallbackBaselineUsd ?? null;
   }

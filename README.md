@@ -42,7 +42,7 @@ Most of the work—discovering engines, caching OpenAPI specs, sanitizing descri
 |---|---|---|---|
 | **Kill Switch** | `LOOP_ENABLED` | `false` | Aborts `run` immediately before any network or LLM call unless set to `'true'`. |
 | **Hard Budget Cap** | `MAX_COST_USD` | `0.50` | Aborts before issuing an LLM request (and immediately after any response) once `spentUsd >= effectiveCapUsd`. |
-| **10× Cost Spike Cap & Alerting** | `COST_SPIKE_MULTIPLIER`, `BASELINE_COST_USD`, `COST_ALERT_WEBHOOK_URL` | `10`× baseline, `""` | Caps the run at `min(MAX_COST_USD, multiplier × median baseline)`, aborts on breach, emits a GitHub Actions `::error::` annotation, records `costAlert` in `audit-logs/*.json`, and sends a Slack/Discord webhook alert. |
+| **10× Cost Spike Cap & Alerting** | `COST_SPIKE_MULTIPLIER`, `BASELINE_COST_USD`, `COST_ALERT_WEBHOOK_URL` | `10`× baseline, `""` | Caps the run at `min(MAX_COST_USD, multiplier × median baseline)` using `metrics/cost-ledger.jsonl` (or `audit-logs/*.json` fallback), aborts on breach, emits a GitHub Actions `::error::` annotation, records `costAlert` in `audit-logs/*.json`, and sends a Slack/Discord webhook alert. |
 | **Scope Cap** | — | `1` engine / run | Processes at most one missing or drifted engine per execution. |
 | **Retry Cap** | `MAX_RETRIES` | `2` | Maximum 3 total attempts (1 primary + 2 escalated repair passes). |
 | **Fork-Only PRs** | `FORK_REPO` | `""` | Refuses to open a PR if `FORK_REPO` is unset; never targets upstream directly. |
@@ -76,7 +76,8 @@ npm install
 | `EVAL_MODELS` | `undefined` | Optional comma-separated model list fallback for `eval` when `--models` is omitted. |
 | `MAX_COST_USD` | `0.50` | Per-run USD spend cap. |
 | `COST_SPIKE_MULTIPLIER` | `10` | Multiplier applied to the historical median baseline cost to compute the spike cap (`> 0`). |
-| `BASELINE_COST_USD` | `undefined` | Optional fallback baseline cost (USD, `> 0`) when `audit-logs/` has no qualifying history yet. |
+| `BASELINE_COST_USD` | `undefined` | Optional fallback baseline cost (USD, `> 0`) when `metrics/cost-ledger.jsonl` and `audit-logs/` have no qualifying history yet. |
+| `COST_LEDGER_PATH` | `<cwd>/metrics/cost-ledger.jsonl` | Path to the persistent JSONL cost ledger (`COST-HISTORY.md` is updated alongside `cost-ledger.jsonl`). |
 | `COST_ALERT_WEBHOOK_URL` | `""` | Optional Slack or Discord incoming webhook URL for cost-guard breach alerts. |
 | `MAX_RETRIES` | `2` | Repair attempts after initial gate failure. |
 | `TARGET_REPO_PATH` | `/Users/caio.reis/caito/n8n-nodes-searchapi` | Local checkout of the target fork. |
@@ -116,7 +117,7 @@ The loop applies six cost-control principles across local runs, evals, and CI:
 2. **Model Tiering (`haiku` → `sonnet`):** Attempt 1 always runs on the primary model (`anthropic/claude-haiku-4.5` or `haiku`) and escalates to `anthropic/claude-sonnet-4.5` (or `sonnet`) only when a deterministic verification gate fails.
 3. **Subscription vs. API (`LLM_PROVIDER`):** Local development and evals run through `ClaudeCliClient` (`LLM_PROVIDER=claude-cli`) on your local Claude Code subscription with `$0` API spend, while CI uses `OpenRouterClient` (`LLM_PROVIDER=openrouter`).
 4. **Anthropic Batch API (`--batch`):** Running `ANTHROPIC_API_KEY=... npm run eval -- --batch` prepares each model's 5 eval worktrees up front and submits all 5 initial generation requests in a single `/v1/messages/batches` job. This stacks the **50% Batch API discount** with the **90% prompt cache read discount** before applying patches and running the 5 local verification gates per worktree.
-5. **10× Baseline Cost Spike Cap & Alerting (`src/runner/cost-guard.ts`):** Before each run, `computeBaselineCostUsd` computes the median `totalCostUsd` across the last 20 qualifying runs (`pr_opened` or `verified_dry_run`) in `audit-logs/` (or falls back to `BASELINE_COST_USD`). `resolveEffectiveCostCap` caps the run at `min(MAX_COST_USD, COST_SPIKE_MULTIPLIER × baseline)` (`10×` by default) and checks spend immediately after every LLM response; on breach, it resets the target repo, logs a `::error title=Cost Guard Alert::` GitHub Actions annotation, posts a Slack/Discord JSON alert to `COST_ALERT_WEBHOOK_URL`, and writes `costAlert` into `audit-logs/<runId>.json` without opening a PR.
+5. **10× Baseline Cost Spike Cap & Alerting (`src/runner/cost-guard.ts`, `src/runner/cost-ledger.ts`):** Before each run, `computeBaselineCostUsd` computes the median `totalCostUsd` across the last 20 qualifying runs (`pr_opened` or `verified_dry_run` with `totalCostUsd > 0`) in `metrics/cost-ledger.jsonl` (falling back to `audit-logs/*.json`, then `BASELINE_COST_USD`). After each run targeting an engine, `appendCostLedgerEntry` appends a summary entry to `metrics/cost-ledger.jsonl` and refreshes `metrics/COST-HISTORY.md`. `resolveEffectiveCostCap` caps the run at `min(MAX_COST_USD, COST_SPIKE_MULTIPLIER × baseline)` (`10×` by default) and checks spend immediately after every LLM response; on breach, it resets the target repo, logs a `::error title=Cost Guard Alert::` GitHub Actions annotation, posts a Slack/Discord JSON alert to `COST_ALERT_WEBHOOK_URL`, and writes `costAlert` into `audit-logs/<runId>.json` without opening a PR.
 6. **Strict Structured Outputs & Deterministic Catalog Patching (`src/llm/schema.ts`, `src/runner/apply.ts`):** All three adapters enforce `ENGINE_SYNC_PATCH_SCHEMA` (`response_format: { type: 'json_schema', strict: true }` on OpenRouter, `--json-schema` on Claude CLI, and forced `emit_engine_patch` tool use on Anthropic Batch). Instead of re-emitting `index.ts`, `groups.ts`, and `actions.ts`, the LLM returns a compact `{ summary, riskFlags, catalog, engineFile, testFile }` payload and `patchCatalogFiles` patches the 3 catalog files idempotently—cutting output tokens by ~40–60% per new engine and eliminating schema-drift parsing failures.
 
 ## Eval Scorecard
@@ -172,11 +173,11 @@ Each fixture is stripped from a detached git worktree, regenerated in `--dry-run
 
 ## GitHub Actions
 
-`.github/workflows/weekly-sync.yml` runs every Monday at `09:00 UTC` (`0 9 * * 1`) and supports manual `workflow_dispatch` with optional `engine` and `dry_run` inputs (defaulting `dry_run` to `true` on manual dispatch).
+`.github/workflows/weekly-sync.yml` runs every Sunday at `11:00 UTC` (`0 11 * * 0`) and supports manual `workflow_dispatch` with optional `engine` and `dry_run` inputs (defaulting `dry_run` to `true` on manual dispatch).
 
 - **Kill switch:** Job skips completely unless repository variable `vars.LOOP_ENABLED == 'true'`.
-- **Least-privilege permissions:** Top-level `permissions: contents: read`; fork pushes and Draft PRs use `secrets.FORK_PR_TOKEN` scoped to `vars.FORK_REPO`.
-- **Audit trail:** Uploads `audit-logs/` as a workflow artifact on every run (`if: always()`).
+- **Least-privilege permissions:** Top-level `permissions: contents: read`; the `sync-loop` job grants `contents: write` only on this repo to commit and push `metrics/cost-ledger.jsonl` and `metrics/COST-HISTORY.md`, while target fork pushes and Draft PRs use `secrets.FORK_PR_TOKEN` scoped to `vars.FORK_REPO`.
+- **Audit trail & persistent cost ledger:** Uploads `audit-logs/` as a workflow artifact and commits updated `metrics/cost-ledger.jsonl` and `metrics/COST-HISTORY.md` on every run (`if: always()`).
 
 ## Known Failure Modes
 

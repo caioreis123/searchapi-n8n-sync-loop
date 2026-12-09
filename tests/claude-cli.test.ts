@@ -250,6 +250,7 @@ test('runSyncLoop works with ClaudeCliClient passed via llmClient and uses claud
       TARGET_REPO_PATH: repoDir,
       CACHE_DIR: cacheDir,
       AUDIT_LOG_DIR: auditLogDir,
+      COST_LEDGER_PATH: join(auditLogDir, 'cost-ledger.jsonl'),
     });
 
     const schemasPassed: string[] = [];

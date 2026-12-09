@@ -126,6 +126,7 @@ test('runSyncLoop escalates model on gate failure, repairs in v3, falls back to 
       TARGET_REPO_PATH: repoDir,
       CACHE_DIR: cacheDir,
       AUDIT_LOG_DIR: auditLogDir,
+      COST_LEDGER_PATH: join(auditLogDir, 'cost-ledger.jsonl'),
       MAX_RETRIES: '2',
     });
 
@@ -206,6 +207,7 @@ test('runSyncLoop repairs on retry with buildPlanRepairPrompt and opens Draft PR
       TARGET_REPO_PATH: repoDir,
       CACHE_DIR: cacheDir,
       AUDIT_LOG_DIR: auditLogDir,
+      COST_LEDGER_PATH: join(auditLogDir, 'cost-ledger.jsonl'),
       FORK_REPO: 'example/n8n-nodes-searchapi',
       MAX_RETRIES: '2',
     });
@@ -307,6 +309,7 @@ test('runSyncLoop records aborted_budget_exceeded audit and cleans working tree 
       TARGET_REPO_PATH: repoDir,
       CACHE_DIR: cacheDir,
       AUDIT_LOG_DIR: auditLogDir,
+      COST_LEDGER_PATH: join(auditLogDir, 'cost-ledger.jsonl'),
       MAX_COST_USD: '0.01',
       MAX_RETRIES: '2',
     });
@@ -402,6 +405,7 @@ test('runSyncLoop aborts with cost_spike_10x alert, cleans working tree, skips P
       TARGET_REPO_PATH: repoDir,
       CACHE_DIR: cacheDir,
       AUDIT_LOG_DIR: auditLogDir,
+      COST_LEDGER_PATH: join(auditLogDir, 'cost-ledger.jsonl'),
       FORK_REPO: 'example/n8n-nodes-searchapi',
       MAX_COST_USD: '0.50',
       COST_SPIKE_MULTIPLIER: '10',
@@ -503,6 +507,7 @@ test('runSyncLoop resets orphan files between retries and on aborted_gate_failur
       TARGET_REPO_PATH: repoDir,
       CACHE_DIR: cacheDir,
       AUDIT_LOG_DIR: auditLogDir,
+      COST_LEDGER_PATH: join(auditLogDir, 'cost-ledger.jsonl'),
       MAX_RETRIES: '1',
     });
 
@@ -577,6 +582,7 @@ test('runSyncLoop passes sharedContextPrompt on initial attempt and v3 repair re
       TARGET_REPO_PATH: repoDir,
       CACHE_DIR: cacheDir,
       AUDIT_LOG_DIR: auditLogDir,
+      COST_LEDGER_PATH: join(auditLogDir, 'cost-ledger.jsonl'),
       MAX_RETRIES: '2',
     });
 
@@ -668,6 +674,7 @@ test('runSyncLoop includes current engine and test files and excludes self from 
       TARGET_REPO_PATH: repoDir,
       CACHE_DIR: cacheDir,
       AUDIT_LOG_DIR: auditLogDir,
+      COST_LEDGER_PATH: join(auditLogDir, 'cost-ledger.jsonl'),
     });
 
     const audit = await runSyncLoop({
@@ -779,6 +786,7 @@ test('runSyncLoop applies compact output with deterministic catalog patching and
       TARGET_REPO_PATH: repoDir,
       CACHE_DIR: cacheDir,
       AUDIT_LOG_DIR: auditLogDir,
+      COST_LEDGER_PATH: join(auditLogDir, 'cost-ledger.jsonl'),
       FORK_REPO: 'example/n8n-nodes-searchapi',
     });
 
@@ -955,6 +963,7 @@ export const google_jobs = {
       TARGET_REPO_PATH: repoDir,
       CACHE_DIR: cacheDir,
       AUDIT_LOG_DIR: auditLogDir,
+      COST_LEDGER_PATH: join(auditLogDir, 'cost-ledger.jsonl'),
     });
 
     const audit = await runSyncLoop({
@@ -970,6 +979,8 @@ export const google_jobs = {
     });
 
     assert.equal(audit.status, 'verified_dry_run');
+    assert.equal(existsSync(join(auditLogDir, 'cost-ledger.jsonl')), true);
+    assert.equal(existsSync(join(auditLogDir, 'COST-HISTORY.md')), true);
     assert.equal(capturedSchemaName, 'engine_plan');
     assert.ok(capturedUserPrompt.includes('lrad'));
     assert.ok(capturedUserPrompt.includes('filters ("Filters"): [job_type]'));
@@ -997,6 +1008,7 @@ test('runSyncLoop gracefully handles a mock llmClient returning files directly w
       TARGET_REPO_PATH: repoDir,
       CACHE_DIR: cacheDir,
       AUDIT_LOG_DIR: auditLogDir,
+      COST_LEDGER_PATH: join(auditLogDir, 'cost-ledger.jsonl'),
     });
 
     const audit = await runSyncLoop({
@@ -1130,6 +1142,7 @@ test('runSyncLoop rejects invalid plan via semantic gates on attempt 0, repairs 
       TARGET_REPO_PATH: repoDir,
       CACHE_DIR: cacheDir,
       AUDIT_LOG_DIR: auditLogDir,
+      COST_LEDGER_PATH: join(auditLogDir, 'cost-ledger.jsonl'),
       MAX_RETRIES: '2',
     });
 
@@ -1191,6 +1204,7 @@ test('runSyncLoop aborts with aborted_gate_failure and resets target repo when s
       TARGET_REPO_PATH: repoDir,
       CACHE_DIR: cacheDir,
       AUDIT_LOG_DIR: auditLogDir,
+      COST_LEDGER_PATH: join(auditLogDir, 'cost-ledger.jsonl'),
       MAX_RETRIES: '2',
     });
 
@@ -1272,5 +1286,115 @@ test('runSyncLoop aborts with aborted_gate_failure and resets target repo when s
     rmSync(repoDir, { recursive: true, force: true });
     rmSync(cacheDir, { recursive: true, force: true });
     rmSync(auditLogDir, { recursive: true, force: true });
+  }
+});
+
+test('runSyncLoop uses costLedgerPath baseline when auditLogDir is empty and skips ledger append on no_drift', async () => {
+  const repoDir = createFakeTargetRepo();
+  const cacheDir = mkdtempSync(join(tmpdir(), 'loop-ledger-cache-'));
+  const auditLogDir = mkdtempSync(join(tmpdir(), 'loop-ledger-audit-'));
+  const ledgerDir = mkdtempSync(join(tmpdir(), 'loop-ledger-metrics-'));
+  const costLedgerPath = join(ledgerDir, 'cost-ledger.jsonl');
+
+  try {
+    writeFileSync(
+      join(repoDir, 'nodes', 'SearchApi', 'engines', 'google.ts'),
+      `export const google = [{ routing: { request: { qs: { q: '={{$value}}' } } } }];`,
+    );
+
+    const noDriftConfig = loadConfig({
+      LOOP_ENABLED: 'true',
+      TARGET_REPO_PATH: repoDir,
+      CACHE_DIR: cacheDir,
+      AUDIT_LOG_DIR: auditLogDir,
+      COST_LEDGER_PATH: costLedgerPath,
+    });
+
+    const noDriftAudit = await runSyncLoop({
+      config: noDriftConfig,
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.includes('searchapi.io/docs/google')) {
+          return new Response('<a href="/docs/google">Google</a>', { status: 200 });
+        }
+        if (url.includes('openapi/google.yaml')) {
+          return new Response(
+            `openapi: 3.0.0\ninfo:\n  title: Google\npaths:\n  /search:\n    get:\n      parameters:\n        - name: q\n          in: query\n          required: true\n          schema:\n            type: string\n`,
+            { status: 200 },
+          );
+        }
+        return new Response('', { status: 200 });
+      },
+    });
+    assert.equal(noDriftAudit.status, 'no_drift');
+    assert.equal(existsSync(costLedgerPath), false);
+
+    writeFileSync(
+      costLedgerPath,
+      `${JSON.stringify({
+        runId: 'prev-run-1',
+        timestamp: '2026-01-01T11:00:00.000Z',
+        targetEngine: 'google_news',
+        status: 'pr_opened',
+        attempts: 1,
+        modelsUsed: ['anthropic/claude-haiku-4.5'],
+        totalTokens: 1000,
+        totalCostUsd: 0.01,
+      })}\n`,
+      'utf8',
+    );
+
+    const spikeConfig = loadConfig({
+      LOOP_ENABLED: 'true',
+      OPENROUTER_API_KEY: 'test-key',
+      TARGET_REPO_PATH: repoDir,
+      CACHE_DIR: cacheDir,
+      AUDIT_LOG_DIR: auditLogDir,
+      COST_LEDGER_PATH: costLedgerPath,
+      MAX_COST_USD: '0.50',
+      COST_SPIKE_MULTIPLIER: '10',
+    });
+
+    const loggedAlerts: string[] = [];
+    const spikeAudit = await runSyncLoop({
+      config: spikeConfig,
+      targetEngine: 'google_finance',
+      dryRun: true,
+      logError: (line) => loggedAlerts.push(line),
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.includes('openapi/google_finance.yaml')) {
+          return new Response(
+            `openapi: 3.0.0\ninfo:\n  title: Google Finance\npaths:\n  /search:\n    get:\n      parameters:\n        - name: q\n          in: query\n          required: true\n          schema:\n            type: string\n`,
+            { status: 200 },
+          );
+        }
+        if (url.includes('searchapi.io/docs/')) {
+          return new Response('', { status: 200 });
+        }
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          model: string;
+          response_format?: { json_schema?: { name?: string } };
+        };
+        return new Response(
+          JSON.stringify(buildOpenRouterLlmResponseForSchema(body, 'Spike attempt', 0.15)),
+          { status: 200 },
+        );
+      },
+    });
+
+    assert.equal(spikeAudit.status, 'aborted_budget_exceeded');
+    assert.equal(spikeAudit.costAlert?.reason, 'cost_spike_10x');
+    assert.equal(spikeAudit.costAlert?.baselineCostUsd, 0.01);
+    assert.equal(spikeAudit.costAlert?.effectiveCapUsd, 0.1);
+    assert.equal(loggedAlerts.length, 1);
+    assert.equal(existsSync(join(ledgerDir, 'COST-HISTORY.md')), true);
+    const ledgerLines = readFileSync(costLedgerPath, 'utf8').trim().split('\n');
+    assert.equal(ledgerLines.length, 2);
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(cacheDir, { recursive: true, force: true });
+    rmSync(auditLogDir, { recursive: true, force: true });
+    rmSync(ledgerDir, { recursive: true, force: true });
   }
 });

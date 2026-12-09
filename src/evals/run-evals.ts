@@ -24,6 +24,7 @@ const UTF8_ENCODING = 'utf8';
 const EVAL_OUTPUT_DIR_NAME = 'eval-output';
 const EVAL_RESULTS_FILE_NAME = 'eval-results.json';
 const SCORECARD_FILE_NAME = 'scorecard.md';
+const COST_LEDGER_FILE_NAME = 'cost-ledger.jsonl';
 const WORKTREE_PREFIX = 'eval-';
 const CACHE_PREFIX = 'eval-cache-';
 const AUDIT_PREFIX = 'eval-audit-';
@@ -605,6 +606,7 @@ export async function runReplayEvals(options: {
             targetRepoPath: prepared.worktreeDir,
             cacheDir: prepared.isolatedCacheDir,
             auditLogDir: prepared.isolatedAuditDir,
+            costLedgerPath: join(prepared.isolatedAuditDir, COST_LEDGER_FILE_NAME),
           },
           targetEngine: fixture.engine,
           dryRun: true,

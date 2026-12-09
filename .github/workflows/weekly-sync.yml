@@ -2,7 +2,7 @@ name: Weekly SearchApi OpenAPI-to-n8n Sync Loop
 
 on:
   schedule:
-    - cron: '0 9 * * 1'
+    - cron: '0 11 * * 0'
   workflow_dispatch:
     inputs:
       engine:
@@ -22,6 +22,8 @@ jobs:
   sync-loop:
     runs-on: ubuntu-latest
     if: ${{ vars.LOOP_ENABLED == 'true' }}
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -57,3 +59,14 @@ jobs:
         with:
           name: loop-audit-logs
           path: audit-logs/
+      - name: Commit and push cost ledger metrics
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          FILES=()
+          if [ -f metrics/cost-ledger.jsonl ]; then FILES+=(metrics/cost-ledger.jsonl); fi
+          if [ -f metrics/COST-HISTORY.md ]; then FILES+=(metrics/COST-HISTORY.md); fi
+          if [ ${#FILES[@]} -eq 0 ]; then exit 0; fi
+          git add "${FILES[@]}"
+          git diff --cached --quiet || (git commit -m "chore(metrics): update cost ledger [skip ci]" && git push)

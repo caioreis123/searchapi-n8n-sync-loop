@@ -16,6 +16,7 @@ export const DEFAULT_MAX_RETRIES = 2;
 export const DEFAULT_TARGET_REPO_PATH = '/Users/caio.reis/caito/n8n-nodes-searchapi';
 export const DEFAULT_CACHE_DIR = resolve(process.cwd(), '.cache');
 export const DEFAULT_AUDIT_LOG_DIR = resolve(process.cwd(), 'audit-logs');
+export const DEFAULT_COST_LEDGER_PATH = resolve(process.cwd(), 'metrics/cost-ledger.jsonl');
 
 const LOOP_ENABLED_VALUE = 'true';
 const USD_PRECISION = 4;
@@ -47,6 +48,7 @@ export interface LoopConfig {
   forkRepo: string;
   cacheDir: string;
   auditLogDir: string;
+  costLedgerPath: string;
 }
 
 function parsePositiveNumber(rawValue: string | undefined, fallbackValue: number): number {
@@ -120,6 +122,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     forkRepo: env.FORK_REPO ?? '',
     cacheDir: env.CACHE_DIR ?? DEFAULT_CACHE_DIR,
     auditLogDir: env.AUDIT_LOG_DIR ?? DEFAULT_AUDIT_LOG_DIR,
+    costLedgerPath: env.COST_LEDGER_PATH?.trim() || DEFAULT_COST_LEDGER_PATH,
   };
 }
 

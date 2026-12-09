@@ -1,3 +1,4 @@
+import { resolve } from 'node:path';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadConfig, assertLoopEnabled, assertWithinBudget } from '../src/config.js';
@@ -14,6 +15,7 @@ test('loadConfig defaults loopEnabled to false and sets safe defaults', () => {
   assert.equal(config.baselineCostUsd, undefined);
   assert.equal(config.costAlertWebhookUrl, '');
   assert.equal(config.maxRetries, 2);
+  assert.equal(config.costLedgerPath, resolve(process.cwd(), 'metrics/cost-ledger.jsonl'));
   assert.equal(config.anthropicApiKey, '');
   assert.equal(config.anthropicBaseUrl, 'https://api.anthropic.com');
 });
@@ -54,6 +56,11 @@ test('loadConfig parses COST_SPIKE_MULTIPLIER, BASELINE_COST_USD, and COST_ALERT
   assert.equal(customConfig.costSpikeMultiplier, 5);
   assert.equal(customConfig.baselineCostUsd, 0.025);
   assert.equal(customConfig.costAlertWebhookUrl, 'https://hooks.slack.com/services/A/B/C');
+
+  const customLedgerConfig = loadConfig({
+    COST_LEDGER_PATH: '/tmp/custom-ledger.jsonl',
+  });
+  assert.equal(customLedgerConfig.costLedgerPath, '/tmp/custom-ledger.jsonl');
 
   assert.throws(() => loadConfig({ COST_SPIKE_MULTIPLIER: '0' }), /Invalid COST_SPIKE_MULTIPLIER/);
   assert.throws(() => loadConfig({ COST_SPIKE_MULTIPLIER: '-2' }), /Invalid COST_SPIKE_MULTIPLIER/);
