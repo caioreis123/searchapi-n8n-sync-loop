@@ -6,6 +6,7 @@ const MAX_PARAM_NAME_LENGTH = 100;
 const MAX_ENUM_VALUE_LENGTH = 120;
 const MAX_DEFAULT_VALUE_LENGTH = 240;
 const COMPONENT_PARAMETER_REF_PREFIX = '#/components/parameters/';
+const COMPONENT_SCHEMA_REF_PREFIX = '#/components/schemas/';
 const SEARCH_ENDPOINT_PATH = '/search';
 const QUERY_PARAMETER_IN = 'query';
 const SANITIZED_PLACEHOLDER = '[removed]';
@@ -34,7 +35,12 @@ export interface SanitizedParam {
   required: boolean;
   description: string;
   enumValues?: string[];
+  enumNumeric?: boolean;
   defaultValue?: string | number | boolean;
+  minimum?: number;
+  maximum?: number;
+  format?: string;
+  example?: string;
 }
 
 export interface EngineSpec {
@@ -46,9 +52,14 @@ export interface EngineSpec {
 }
 
 interface RawSchema {
+  $ref?: string;
   type?: string;
   enum?: unknown[];
   default?: unknown;
+  minimum?: unknown;
+  maximum?: unknown;
+  format?: unknown;
+  example?: unknown;
 }
 
 interface RawParameter {
@@ -57,13 +68,17 @@ interface RawParameter {
   in?: string;
   required?: boolean;
   description?: string;
+  example?: unknown;
   schema?: RawSchema;
 }
 
 interface RawOpenApiDocument {
   info?: { title?: string };
   paths?: Record<string, { get?: { parameters?: RawParameter[] } }>;
-  components?: { parameters?: Record<string, RawParameter> };
+  components?: {
+    parameters?: Record<string, RawParameter>;
+    schemas?: Record<string, RawSchema>;
+  };
 }
 
 function sanitizeText(rawText: string | undefined, maxLength = MAX_DESCRIPTION_LENGTH): string {
@@ -96,6 +111,41 @@ function resolveParameter(
   return parameter;
 }
 
+function resolveSchema(
+  schema: RawSchema | undefined,
+  componentSchemas: Record<string, RawSchema>,
+  visited = new Set<string>(),
+): RawSchema | undefined {
+  if (!schema) return undefined;
+  if (schema.$ref) {
+    if (!schema.$ref.startsWith(COMPONENT_SCHEMA_REF_PREFIX)) return schema;
+    const schemaName = schema.$ref.slice(COMPONENT_SCHEMA_REF_PREFIX.length);
+    if (visited.has(schemaName)) return undefined;
+    const target = componentSchemas[schemaName];
+    if (!target) return schema;
+    visited.add(schemaName);
+    const resolvedTarget = resolveSchema(target, componentSchemas, visited);
+    return resolvedTarget ? { ...resolvedTarget, ...schema } : schema;
+  }
+  return schema;
+}
+
+function extractFiniteNumber(rawValue: unknown): number | undefined {
+  return typeof rawValue === 'number' && Number.isFinite(rawValue) ? rawValue : undefined;
+}
+
+function extractExampleValue(rawExample: unknown): string | undefined {
+  if (
+    typeof rawExample === 'string' ||
+    typeof rawExample === 'number' ||
+    typeof rawExample === 'boolean'
+  ) {
+    const sanitized = sanitizeText(String(rawExample), MAX_DEFAULT_VALUE_LENGTH);
+    return sanitized.length > 0 ? sanitized : undefined;
+  }
+  return undefined;
+}
+
 function extractDefaultValue(rawDefault: unknown): string | number | boolean | undefined {
   if (typeof rawDefault === 'string') {
     return sanitizeText(rawDefault, MAX_DEFAULT_VALUE_LENGTH);
@@ -114,6 +164,7 @@ export function parseOpenApiSpec(engine: string, yamlContent: string, docsUrlOve
   const document = (parseYaml(yamlContent, { uniqueKeys: false }) ?? {}) as RawOpenApiDocument;
   const rawParameters = document.paths?.[SEARCH_ENDPOINT_PATH]?.get?.parameters ?? [];
   const componentParameters = document.components?.parameters ?? {};
+  const componentSchemas = document.components?.schemas ?? {};
   const sanitizedParams: SanitizedParam[] = [];
   const seenNames = new Set<string>();
 
@@ -127,21 +178,41 @@ export function parseOpenApiSpec(engine: string, yamlContent: string, docsUrlOve
       continue;
     }
     seenNames.add(sanitizedName);
-    const enumValues = Array.isArray(resolved.schema?.enum)
-      ? resolved.schema.enum
+    const schema = resolveSchema(resolved.schema, componentSchemas);
+    const paramType = normalizeParamType(schema?.type);
+    const rawEnumEntries = Array.isArray(schema?.enum) ? schema.enum : undefined;
+    const enumValues = rawEnumEntries
+      ? rawEnumEntries
           .filter((value) => value !== null && value !== undefined)
           .map((value) => sanitizeText(String(value), MAX_ENUM_VALUE_LENGTH))
           .filter((value) => value.length > 0)
       : undefined;
-    const defaultValue = extractDefaultValue(resolved.schema?.default);
+    const enumNumeric =
+      (paramType === 'integer' || paramType === 'number') &&
+      rawEnumEntries !== undefined &&
+      rawEnumEntries.length > 0 &&
+      rawEnumEntries.every((value) => typeof value === 'number' && Number.isFinite(value));
+    const defaultValue = extractDefaultValue(schema?.default);
+    const minimum = extractFiniteNumber(schema?.minimum);
+    const maximum = extractFiniteNumber(schema?.maximum);
+    const format =
+      typeof schema?.format === 'string'
+        ? sanitizeText(schema.format, MAX_PARAM_NAME_LENGTH) || undefined
+        : undefined;
+    const example = extractExampleValue(resolved.example ?? schema?.example);
 
     sanitizedParams.push({
       name: sanitizedName,
-      type: normalizeParamType(resolved.schema?.type),
+      type: paramType,
       required: Boolean(resolved.required),
       description: sanitizeText(resolved.description),
       ...(enumValues && enumValues.length > 0 ? { enumValues } : {}),
+      ...(enumNumeric ? { enumNumeric: true } : {}),
       ...(defaultValue !== undefined ? { defaultValue } : {}),
+      ...(minimum !== undefined ? { minimum } : {}),
+      ...(maximum !== undefined ? { maximum } : {}),
+      ...(format !== undefined ? { format } : {}),
+      ...(example !== undefined ? { example } : {}),
     });
   }
 
