@@ -1,7 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { ENGINE_PLAN_SCHEMA, type EnginePlan } from '../src/generator/plan-schema.js';
 import { OpenRouterClient } from '../src/llm/openrouter.js';
-import { buildGenerationPrompts, buildRepairPrompt } from '../src/llm/prompt.js';
+import {
+  buildGenerationPrompts,
+  buildPlanPrompts,
+  buildPlanRepairPrompt,
+  buildRepairPrompt,
+} from '../src/llm/prompt.js';
 import { ENGINE_SYNC_PATCH_SCHEMA } from '../src/llm/schema.js';
 import type { EngineSpec } from '../src/openapi/parse.js';
 
@@ -407,4 +413,199 @@ test('OpenRouterClient sends strict json_schema response_format and parses compa
     { path: 'nodes/SearchApi/engines/google_finance.ts', content: 'export const google_finance = [];' },
     { path: 'test/google_finance.test.mjs', content: 'import test from "node:test";' },
   ]);
+});
+
+test('OpenRouterClient sends engine_plan schema and returns parsed.plan when mode is plan', async () => {
+  let capturedBody: {
+    response_format?: {
+      type?: string;
+      json_schema?: { name?: string; strict?: boolean; schema?: unknown };
+    };
+  } = {};
+
+  const samplePlan: EnginePlan = {
+    summary: 'Add google_finance',
+    riskFlags: ['custom enum'],
+    resourceDisplayName: 'Google Finance',
+    catalog: {
+      groupValue: 'googleSearch',
+      groupName: 'Google',
+      action: 'Search Google Finance',
+      description: 'Get financial market data',
+    },
+    params: [
+      {
+        name: 'q',
+        displayName: 'Query',
+        description: 'Ticker symbol or company name.',
+        bucket: 'top_level',
+        collectionDisplayName: null,
+        placeholder: null,
+        omitWhenZero: false,
+        optionLabels: null,
+      },
+    ],
+  };
+
+  const client = new OpenRouterClient({
+    apiKey: TEST_API_KEY,
+    baseUrl: TEST_BASE_URL,
+    maxCostUsd: TEST_MAX_COST_USD,
+    fetchImpl: async (_input, init) => {
+      capturedBody = JSON.parse(String(init?.body ?? '{}')) as typeof capturedBody;
+      return new Response(
+        JSON.stringify({
+          model: TEST_MODEL_HAIKU,
+          choices: [{ message: { content: JSON.stringify(samplePlan) } }],
+          usage: { prompt_tokens: 80, completion_tokens: 40, cost: 0.002 },
+        }),
+        { status: HTTP_STATUS_OK },
+      );
+    },
+  });
+
+  const result = await client.generateFiles({
+    model: TEST_MODEL_HAIKU,
+    engine: 'google_finance',
+    mode: 'plan',
+    systemPrompt: 'sys',
+    userPrompt: 'usr',
+  });
+
+  assert.deepEqual(capturedBody.response_format, {
+    type: 'json_schema',
+    json_schema: {
+      name: 'engine_plan',
+      strict: true,
+      schema: ENGINE_PLAN_SCHEMA,
+    },
+  });
+  assert.deepEqual(result.parsed.plan, samplePlan);
+  assert.equal(result.parsed.summary, 'Add google_finance');
+  assert.deepEqual(result.parsed.riskFlags, ['custom enum']);
+  assert.equal(result.parsed.catalog?.groupValue, 'googleSearch');
+  assert.deepEqual(result.parsed.files, []);
+});
+
+test('buildPlanPrompts compresses helper and large enums and extracts compact groups and sibling labels', () => {
+  const largeNonHelperEnum = Array.from({ length: 35 }, (_, idx) => `item_${idx + 1}`);
+  const spec: EngineSpec = {
+    engine: 'google_finance',
+    title: 'Google Finance API',
+    docsUrl: 'https://www.searchapi.io/docs/google-finance',
+    openApiUrl: 'https://www.searchapi.io/openapi/google_finance.yaml',
+    params: [
+      { name: 'q', type: 'string', required: true, description: 'Ticker' },
+      { name: 'gl', type: 'string', required: false, description: 'Country', enumValues: ['us', 'br', 'gb'] },
+      { name: 'window', type: 'string', required: false, description: 'Window', enumValues: ['1D', '5D', '1M'] },
+      { name: 'exchange', type: 'string', required: false, description: 'Exchange', enumValues: largeNonHelperEnum },
+    ],
+  };
+
+  const siblingSource = `
+const displayOptions = { show: { resource: ['google_news'] } };
+const properties = [
+  {
+    displayName: 'Search Query',
+    name: 'q',
+    type: 'string',
+    default: '',
+    displayOptions,
+    routing: { request: { qs: { q: '={{$value}}' } } },
+  },
+  {
+    displayName: 'Localization',
+    name: 'localization',
+    type: 'collection',
+    placeholder: 'Add Localization',
+    default: {},
+    options: [
+      {
+        displayName: 'Country',
+        name: 'gl',
+        type: 'options',
+        options: [],
+        default: '',
+        routing: { request: { qs: { gl: '={{$value}}' } } },
+      },
+    ],
+    displayOptions,
+  },
+];
+`;
+
+  const groupsTs = `
+export const ENGINE_GROUPS = [
+  {
+    name: 'Google',
+    value: 'googleSearch',
+    engines: ['google', 'google_news', 'google_jobs', 'google_images', 'google_ai_mode'],
+  },
+];
+`;
+
+  const actionsTs = `
+export const ENGINE_ACTIONS = {
+  google_news: { action: 'Search Google News', description: 'Get news articles for a query' },
+};
+`;
+
+  const prompts = buildPlanPrompts({
+    spec,
+    siblingFiles: [{ path: 'nodes/SearchApi/engines/google_news.ts', content: siblingSource }],
+    groupsTs,
+    actionsTs,
+  });
+
+  assert.ok(prompts.sharedContextPrompt.includes('googleSearch: Google [google, google_news, google_jobs, google_images, +1 more]'));
+  assert.ok(prompts.sharedContextPrompt.includes('google_news: action="Search Google News"'));
+  assert.ok(prompts.userPrompt.includes('q -> "Search Query" (top_level)'));
+  assert.ok(prompts.userPrompt.includes('gl -> "Country" (localization)'));
+  assert.ok(prompts.userPrompt.includes('"enumStrategy": "countryOptions"'));
+  assert.ok(prompts.userPrompt.includes('"enumStrategy": "autoLabel"'));
+  assert.ok(prompts.userPrompt.includes('"enumCount": 35'));
+  assert.ok(prompts.userPrompt.includes('"enumValues": [\n        "1D",\n        "5D",\n        "1M"\n      ]'));
+  assert.ok(!prompts.userPrompt.includes('item_35'));
+});
+
+test('buildPlanPrompts scopes parameterDrift strictly to missingParams and existingCollections and buildPlanRepairPrompt truncates failures', () => {
+  const spec: EngineSpec = {
+    engine: 'google_jobs',
+    title: 'Google Jobs API',
+    docsUrl: 'https://www.searchapi.io/docs/google-jobs',
+    openApiUrl: 'https://www.searchapi.io/openapi/google_jobs.yaml',
+    params: [
+      { name: 'q', type: 'string', required: true, description: 'Existing query param' },
+      { name: 'lrad', type: 'number', required: false, description: 'Search radius in km' },
+    ],
+  };
+
+  const driftPrompts = buildPlanPrompts({
+    spec,
+    siblingFiles: [{ path: 'nodes/SearchApi/engines/google_news.ts', content: 'export const google_news = {};' }],
+    groupsTs: "export const ENGINE_GROUPS = [{ name: 'Google', value: 'googleSearch', engines: ['google'] }];",
+    missingParams: ['lrad'],
+    existingCollections: [
+      { name: 'geographic_location', displayName: 'Geographic Location', paramNames: ['location', 'uule'] },
+    ],
+  });
+
+  assert.equal(driftPrompts.sharedContextPrompt, '');
+  assert.ok(driftPrompts.userPrompt.includes('lrad'));
+  assert.ok(driftPrompts.userPrompt.includes('geographic_location ("Geographic Location"): [location, uule]'));
+  assert.ok(driftPrompts.userPrompt.includes('"catalog": null'));
+  assert.ok(!driftPrompts.userPrompt.includes('Existing query param'));
+  assert.ok(!driftPrompts.userPrompt.includes('googleSearch'));
+
+  const previousPlan: EnginePlan = {
+    summary: 'Add lrad',
+    riskFlags: [],
+    resourceDisplayName: 'Google Jobs',
+    catalog: null,
+    params: [],
+  };
+  const repairPrompt = buildPlanRepairPrompt(driftPrompts.userPrompt, previousPlan, 'e'.repeat(4500));
+  assert.ok(repairPrompt.includes('Plan Generated In Previous Attempt'));
+  assert.ok(repairPrompt.includes('Verification Gate Failures From Previous Attempt'));
+  assert.ok(!repairPrompt.includes('e'.repeat(4001)));
 });

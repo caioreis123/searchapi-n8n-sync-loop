@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadConfig } from '../src/config.js';
+import { ENGINE_PLAN_SCHEMA } from '../src/generator/plan-schema.js';
 import { AnthropicBatchClient, computeAnthropicBatchUsage } from '../src/llm/anthropic-batch.js';
 import { ENGINE_SYNC_PATCH_SCHEMA } from '../src/llm/schema.js';
 import { runReplayEvals } from '../src/evals/run-evals.js';
@@ -265,6 +266,7 @@ test('runReplayEvals with batch: true submits all fixtures in a single batch and
 
     let createBatchCalls = 0;
     let submittedBatchSize = 0;
+    let submittedToolNames: string[] = [];
 
     const fakeFetch: typeof fetch = async (input, init) => {
       const url = String(input);
@@ -279,8 +281,11 @@ test('runReplayEvals with batch: true submits all fixtures in a single batch and
       }
       if (url.endsWith('/v1/messages/batches') && init?.method === 'POST') {
         createBatchCalls += 1;
-        const body = JSON.parse(String(init.body ?? '{}')) as { requests: unknown[] };
+        const body = JSON.parse(String(init.body ?? '{}')) as {
+          requests: Array<{ params: { tool_choice?: { name?: string } } }>;
+        };
         submittedBatchSize = body.requests.length;
+        submittedToolNames = body.requests.map((req) => req.params.tool_choice?.name ?? '');
         return new Response(JSON.stringify({ id: 'msgbatch_eval_1' }), { status: 200 });
       }
       if (url.endsWith('/v1/messages/batches/msgbatch_eval_1')) {
@@ -309,17 +314,31 @@ test('runReplayEvals with batch: true submits all fixtures in a single batch and
                 model: 'claude-haiku-4-5-20251001',
                 content: [
                   {
-                    type: 'text',
-                    text: JSON.stringify({
+                    type: 'tool_use',
+                    name: 'emit_engine_plan',
+                    input: {
                       summary: `Add ${engine}`,
                       riskFlags: [],
-                      files: [
+                      resourceDisplayName: engine,
+                      catalog: {
+                        groupValue: 'all',
+                        groupName: 'All',
+                        action: `Search ${engine}`,
+                        description: `Search ${engine} results`,
+                      },
+                      params: [
                         {
-                          path: `nodes/SearchApi/engines/${engine}.ts`,
-                          content: `export const ${engine} = [{ routing: { request: { qs: { q: '={{$value}}' } } } }];`,
+                          name: 'q',
+                          displayName: 'Query',
+                          description: 'Search query.',
+                          bucket: 'top_level',
+                          collectionDisplayName: null,
+                          placeholder: null,
+                          omitWhenZero: false,
+                          optionLabels: null,
                         },
                       ],
-                    }),
+                    },
                   },
                 ],
                 usage: {
@@ -364,6 +383,7 @@ test('runReplayEvals with batch: true submits all fixtures in a single batch and
 
     assert.equal(createBatchCalls, 1);
     assert.equal(submittedBatchSize, 5);
+    assert.deepEqual(submittedToolNames, Array(5).fill('emit_engine_plan'));
     assert.equal(existsSync(scorecardPath), true);
 
     const savedResults = JSON.parse(readFileSync(join(outputDir, 'eval-results.json'), 'utf8')) as Array<{
@@ -508,18 +528,29 @@ test('AnthropicBatchClient.fetchBatchResults parses emit_engine_patch tool_use b
                 content: [
                   {
                     type: 'tool_use',
-                    name: 'emit_engine_patch',
+                    name: 'emit_engine_plan',
                     input: {
                       summary: 'Add google_news',
                       riskFlags: [],
+                      resourceDisplayName: 'Google News',
                       catalog: {
                         groupValue: 'googleSearch',
                         groupName: 'Google',
                         action: 'Search Google News',
                         description: 'Get Google News articles',
                       },
-                      engineFile: `export const google_news = [{ routing: { request: { qs: { q: '={{$value}}' } } } }];`,
-                      testFile: '// unit test',
+                      params: [
+                        {
+                          name: 'q',
+                          displayName: 'Search Query',
+                          description: 'Search query for news.',
+                          bucket: 'top_level',
+                          collectionDisplayName: null,
+                          placeholder: null,
+                          omitWhenZero: false,
+                          optionLabels: null,
+                        },
+                      ],
                     },
                   },
                 ],
@@ -550,7 +581,7 @@ test('AnthropicBatchClient.fetchBatchResults parses emit_engine_patch tool_use b
           indexText.includes("export { google_news } from './google_news';") &&
           groupsText.includes("'google_news'") &&
           actionsText.includes('google_news:') &&
-          testText === '// unit test';
+          testText.startsWith('// @generated by searchapi-n8n-sync-loop');
         return { passed: true, gates: [{ name: 'lint', passed: true, output: 'ok' }], missingParams: [] };
       },
     });
@@ -560,4 +591,90 @@ test('AnthropicBatchClient.fetchBatchResults parses emit_engine_patch tool_use b
     rmSync(gitRepoDir, { recursive: true, force: true });
     rmSync(outputDir, { recursive: true, force: true });
   }
+});
+
+test('AnthropicBatchClient supports mode plan with emit_engine_plan tool and ENGINE_PLAN_SCHEMA', async () => {
+  let capturedCreateBody: {
+    requests?: Array<{
+      params: {
+        tools?: Array<{ name: string; input_schema: unknown }>;
+        tool_choice?: { type: string; name: string };
+      };
+    }>;
+  } = {};
+
+  const planInput = {
+    summary: 'Add google_finance',
+    riskFlags: [],
+    resourceDisplayName: 'Google Finance',
+    catalog: {
+      groupValue: 'googleSearch',
+      groupName: 'Google',
+      action: 'Search Google Finance',
+      description: 'Get market data',
+    },
+    params: [
+      {
+        name: 'q',
+        displayName: 'Query',
+        description: 'Ticker symbol.',
+        bucket: 'top_level',
+        collectionDisplayName: null,
+        placeholder: null,
+        omitWhenZero: false,
+        optionLabels: null,
+      },
+    ],
+  };
+
+  const client = new AnthropicBatchClient({
+    apiKey: TEST_API_KEY,
+    baseUrl: TEST_BASE_URL,
+    maxCostUsd: TEST_MAX_COST_USD,
+    fetchImpl: async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/v1/messages/batches') && init?.method === 'POST') {
+        capturedCreateBody = JSON.parse(String(init.body ?? '{}')) as typeof capturedCreateBody;
+        return new Response(JSON.stringify({ id: 'msgbatch_plan_1' }), { status: 200 });
+      }
+      if (url.endsWith('/results')) {
+        return new Response(
+          JSON.stringify({
+            custom_id: 'google_finance',
+            result: {
+              type: 'succeeded',
+              message: {
+                model: 'claude-haiku-4-5-20251001',
+                content: [{ type: 'tool_use', name: 'emit_engine_plan', input: planInput }],
+                usage: { input_tokens: 200, output_tokens: 100 },
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+
+  await client.createBatch([
+    {
+      customId: 'google_finance',
+      model: 'haiku',
+      mode: 'plan',
+      systemPrompt: 'sys',
+      userPrompt: 'usr',
+    },
+  ]);
+
+  const firstReq = capturedCreateBody.requests?.[0];
+  assert.equal(firstReq?.params.tools?.[0]?.name, 'emit_engine_plan');
+  assert.deepEqual(firstReq?.params.tools?.[0]?.input_schema, ENGINE_PLAN_SCHEMA);
+  assert.deepEqual(firstReq?.params.tool_choice, { type: 'tool', name: 'emit_engine_plan' });
+
+  const results = await client.fetchBatchResults('https://api.anthropic.com/v1/messages/batches/msgbatch_plan_1/results');
+  const item = results.get('google_finance');
+  assert.equal(item?.succeeded, true);
+  assert.deepEqual(item?.parsed?.plan, planInput);
+  assert.deepEqual(item?.parsed?.files, []);
 });

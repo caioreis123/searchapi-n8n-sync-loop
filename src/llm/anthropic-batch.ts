@@ -1,8 +1,13 @@
 import { assertWithinBudget, DEFAULT_ANTHROPIC_BASE_URL } from '../config.js';
+import { ENGINE_PLAN_SCHEMA } from '../generator/plan-schema.js';
 import { ENGINE_SYNC_PATCH_SCHEMA, normalizeGeneratedPayload } from './schema.js';
 import {
+  DEFAULT_LLM_GENERATION_MODE,
+  normalizeEnginePlanToFileSet,
   parseGeneratedFileSet,
+  stripMarkdownCodeFence,
   type GeneratedFileSet,
+  type LlmGenerationMode,
   type LlmUsage,
 } from './types.js';
 
@@ -18,6 +23,9 @@ const TOOL_CHOICE_TYPE_TOOL = 'tool';
 const EMIT_ENGINE_PATCH_TOOL_NAME = 'emit_engine_patch';
 const EMIT_ENGINE_PATCH_TOOL_DESCRIPTION =
   'Emit the engine TypeScript file, unit test, and optional catalog metadata.';
+const EMIT_ENGINE_PLAN_TOOL_NAME = 'emit_engine_plan';
+const EMIT_ENGINE_PLAN_TOOL_DESCRIPTION =
+  'Emit a compact structured engine plan with resource display name, catalog metadata, and parameter UX plan.';
 const EPHEMERAL_CACHE_TYPE = 'ephemeral';
 const DETERMINISTIC_TEMPERATURE = 0;
 const MAX_COMPLETION_TOKENS = 8192;
@@ -73,6 +81,7 @@ const OPUS_LEGACY_TOKEN_RATES: ModelTokenRates = {
 export interface BatchRequestItem {
   customId: string;
   model: string;
+  mode?: LlmGenerationMode;
   systemPrompt: string;
   sharedContextPrompt?: string;
   userPrompt: string;
@@ -255,24 +264,33 @@ export class AnthropicBatchClient {
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       headers: this.buildHeaders(true),
       body: JSON.stringify({
-        requests: requests.map((item) => ({
-          custom_id: item.customId,
-          params: {
-            model: normalizeAnthropicBatchModel(item.model),
-            max_tokens: MAX_COMPLETION_TOKENS,
-            temperature: DETERMINISTIC_TEMPERATURE,
-            system: buildSystemBlocks(item.systemPrompt, item.sharedContextPrompt),
-            tools: [
-              {
-                name: EMIT_ENGINE_PATCH_TOOL_NAME,
-                description: EMIT_ENGINE_PATCH_TOOL_DESCRIPTION,
-                input_schema: ENGINE_SYNC_PATCH_SCHEMA,
-              },
-            ],
-            tool_choice: { type: TOOL_CHOICE_TYPE_TOOL, name: EMIT_ENGINE_PATCH_TOOL_NAME },
-            messages: [{ role: USER_ROLE, content: item.userPrompt }],
-          },
-        })),
+        requests: requests.map((item) => {
+          const isPlanMode = (item.mode ?? DEFAULT_LLM_GENERATION_MODE) === 'plan';
+          const toolName = isPlanMode ? EMIT_ENGINE_PLAN_TOOL_NAME : EMIT_ENGINE_PATCH_TOOL_NAME;
+          const toolDescription = isPlanMode
+            ? EMIT_ENGINE_PLAN_TOOL_DESCRIPTION
+            : EMIT_ENGINE_PATCH_TOOL_DESCRIPTION;
+          const inputSchema = isPlanMode ? ENGINE_PLAN_SCHEMA : ENGINE_SYNC_PATCH_SCHEMA;
+
+          return {
+            custom_id: item.customId,
+            params: {
+              model: normalizeAnthropicBatchModel(item.model),
+              max_tokens: MAX_COMPLETION_TOKENS,
+              temperature: DETERMINISTIC_TEMPERATURE,
+              system: buildSystemBlocks(item.systemPrompt, item.sharedContextPrompt),
+              tools: [
+                {
+                  name: toolName,
+                  description: toolDescription,
+                  input_schema: inputSchema,
+                },
+              ],
+              tool_choice: { type: TOOL_CHOICE_TYPE_TOOL, name: toolName },
+              messages: [{ role: USER_ROLE, content: item.userPrompt }],
+            },
+          };
+        }),
       }),
     });
 
@@ -371,20 +389,38 @@ export class AnthropicBatchClient {
         const contentBlocks = message.content ?? [];
         const toolUseBlock = contentBlocks.find(
           (block) =>
-            block.type === TOOL_USE_CONTENT_TYPE && block.name === EMIT_ENGINE_PATCH_TOOL_NAME,
+            block.type === TOOL_USE_CONTENT_TYPE &&
+            (block.name === EMIT_ENGINE_PLAN_TOOL_NAME || block.name === EMIT_ENGINE_PATCH_TOOL_NAME),
         );
 
         try {
-          const parsed =
-            toolUseBlock && toolUseBlock.input !== undefined
-              ? normalizeGeneratedPayload(toolUseBlock.input)
-              : parseGeneratedFileSet(
-                  contentBlocks
-                    .filter((block) => block.type === TEXT_CONTENT_TYPE && typeof block.text === 'string')
-                    .map((block) => block.text ?? '')
-                    .join(''),
-                  ANTHROPIC_BATCH_PROVIDER_LABEL,
-                );
+          let parsed: GeneratedFileSet;
+          if (toolUseBlock && toolUseBlock.input !== undefined) {
+            parsed =
+              toolUseBlock.name === EMIT_ENGINE_PLAN_TOOL_NAME
+                ? normalizeEnginePlanToFileSet(toolUseBlock.input)
+                : normalizeGeneratedPayload(toolUseBlock.input);
+          } else {
+            const rawText = contentBlocks
+              .filter((block) => block.type === TEXT_CONTENT_TYPE && typeof block.text === 'string')
+              .map((block) => block.text ?? '')
+              .join('');
+            const rawJson = JSON.parse(stripMarkdownCodeFence(rawText)) as unknown;
+            const looksLikePlan =
+              rawJson !== null &&
+              typeof rawJson === 'object' &&
+              !Array.isArray(rawJson) &&
+              ('resourceDisplayName' in rawJson || 'params' in rawJson) &&
+              !('files' in rawJson) &&
+              !('engineFile' in rawJson) &&
+              !('testFile' in rawJson);
+            parsed = parseGeneratedFileSet(
+              rawText,
+              ANTHROPIC_BATCH_PROVIDER_LABEL,
+              undefined,
+              looksLikePlan ? 'plan' : 'patch',
+            );
+          }
           results.set(customId, {
             customId,
             succeeded: true,

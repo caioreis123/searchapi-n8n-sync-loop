@@ -23,16 +23,77 @@ function createFakeTargetRepo(): string {
   return repoDir;
 }
 
+function createSampleGoogleFinancePlan(summary = 'Add google_finance') {
+  return {
+    summary,
+    riskFlags: [],
+    resourceDisplayName: 'Google Finance',
+    catalog: {
+      groupValue: 'googleSearch',
+      groupName: 'Google',
+      action: 'Search Google Finance',
+      description: 'Get stock quotes',
+    },
+    params: [
+      {
+        name: 'q',
+        displayName: 'Query',
+        description: 'Ticker symbol.',
+        bucket: 'top_level',
+        collectionDisplayName: null,
+        placeholder: null,
+        omitWhenZero: false,
+        optionLabels: null,
+      },
+    ],
+  };
+}
+
+function buildOpenRouterLlmResponseForSchema(
+  body: { model: string; response_format?: { json_schema?: { name?: string } } },
+  summary = 'Add google_finance',
+  cost = 0.01,
+) {
+  const schemaName = body.response_format?.json_schema?.name;
+  const contentPayload =
+    schemaName === 'engine_plan'
+      ? createSampleGoogleFinancePlan(summary)
+      : {
+          summary,
+          riskFlags: [],
+          catalog: {
+            groupValue: 'googleSearch',
+            groupName: 'Google',
+            action: 'Search Google Finance',
+            description: 'Get stock quotes',
+          },
+          engineFile: 'export const google_finance = {};',
+          testFile: '// test google_finance',
+        };
+  return {
+    model: body.model,
+    choices: [
+      {
+        message: {
+          content: JSON.stringify(contentPayload),
+        },
+      },
+    ],
+    usage: { prompt_tokens: 100, completion_tokens: 50, cost },
+  };
+}
+
 test('runSyncLoop aborts immediately when LOOP_ENABLED is false', async () => {
   const config = loadConfig({ LOOP_ENABLED: 'false' });
   await assert.rejects(() => runSyncLoop({ config }), /LOOP_ENABLED/);
 });
 
-test('runSyncLoop escalates model on gate failure and aborts after maxRetries without opening PR', async () => {
+test('runSyncLoop escalates model on gate failure, repairs in v3, falls back to v2 on final retry, and aborts without PR', async () => {
   const repoDir = createFakeTargetRepo();
   const cacheDir = mkdtempSync(join(tmpdir(), 'loop-cache-'));
   const auditLogDir = mkdtempSync(join(tmpdir(), 'loop-audit-'));
   const modelsRequested: string[] = [];
+  const schemasRequested: string[] = [];
   let prOpened = false;
 
   try {
@@ -47,26 +108,14 @@ test('runSyncLoop escalates model on gate failure and aborts after maxRetries wi
       if (url.includes('searchapi.io/docs/')) {
         return new Response('', { status: 200 });
       }
-      const body = JSON.parse(String(init?.body ?? '{}')) as { model: string };
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        model: string;
+        response_format?: { json_schema?: { name?: string } };
+      };
       modelsRequested.push(body.model);
+      schemasRequested.push(body.response_format?.json_schema?.name ?? '');
       return new Response(
-        JSON.stringify({
-          model: body.model,
-          choices: [
-            {
-              message: {
-                content: JSON.stringify({
-                  summary: 'Add google_finance',
-                  riskFlags: [],
-                  files: [
-                    { path: 'nodes/SearchApi/engines/google_finance.ts', content: 'export const google_finance = {};' },
-                  ],
-                }),
-              },
-            },
-          ],
-          usage: { prompt_tokens: 100, completion_tokens: 50, cost: 0.01 },
-        }),
+        JSON.stringify(buildOpenRouterLlmResponseForSchema(body)),
         { status: 200 },
       );
     };
@@ -111,6 +160,7 @@ test('runSyncLoop escalates model on gate failure and aborts after maxRetries wi
       'anthropic/claude-sonnet-4.5',
       'anthropic/claude-sonnet-4.5',
     ]);
+    assert.deepEqual(schemasRequested, ['engine_plan', 'engine_plan', 'engine_sync_patch']);
     assert.equal(prOpened, false);
   } finally {
     rmSync(repoDir, { recursive: true, force: true });
@@ -119,10 +169,11 @@ test('runSyncLoop escalates model on gate failure and aborts after maxRetries wi
   }
 });
 
-test('runSyncLoop repairs on retry and opens Draft PR when verification passes', async () => {
+test('runSyncLoop repairs on retry with buildPlanRepairPrompt and opens Draft PR when verification passes', async () => {
   const repoDir = createFakeTargetRepo();
   const cacheDir = mkdtempSync(join(tmpdir(), 'loop-cache-'));
   const auditLogDir = mkdtempSync(join(tmpdir(), 'loop-audit-'));
+  const capturedUserPrompts: string[] = [];
   let verifyAttempt = 0;
 
   try {
@@ -137,25 +188,14 @@ test('runSyncLoop repairs on retry and opens Draft PR when verification passes',
       if (url.includes('searchapi.io/docs/')) {
         return new Response('', { status: 200 });
       }
-      const body = JSON.parse(String(init?.body ?? '{}')) as { model: string };
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        model: string;
+        response_format?: { json_schema?: { name?: string } };
+        messages: Array<{ role: string; content: unknown }>;
+      };
+      capturedUserPrompts.push(String(body.messages.find((message) => message.role === 'user')?.content ?? ''));
       return new Response(
-        JSON.stringify({
-          model: body.model,
-          choices: [
-            {
-              message: {
-                content: JSON.stringify({
-                  summary: 'Add google_finance',
-                  riskFlags: [],
-                  files: [
-                    { path: 'nodes/SearchApi/engines/google_finance.ts', content: 'export const google_finance = {};' },
-                  ],
-                }),
-              },
-            },
-          ],
-          usage: { prompt_tokens: 100, completion_tokens: 50, cost: 0.01 },
-        }),
+        JSON.stringify(buildOpenRouterLlmResponseForSchema(body)),
         { status: 200 },
       );
     };
@@ -187,33 +227,44 @@ test('runSyncLoop repairs on retry and opens Draft PR when verification passes',
     assert.equal(dryRunAudit.status, 'verified_dry_run');
     assert.equal(dryRunAudit.attempts, 1);
 
-    const prAudit = await runSyncLoop({
-      config,
-      targetEngine: 'google_finance',
-      dryRun: false,
-      fetchImpl: fakeFetch,
-      verifyImpl: () => {
-        verifyAttempt += 1;
-        if (verifyAttempt === 1) {
+    const prRepoDir = createFakeTargetRepo();
+    try {
+      capturedUserPrompts.length = 0;
+      const prAudit = await runSyncLoop({
+        config: {
+          ...config,
+          targetRepoPath: prRepoDir,
+        },
+        targetEngine: 'google_finance',
+        dryRun: false,
+        fetchImpl: fakeFetch,
+        verifyImpl: () => {
+          verifyAttempt += 1;
+          if (verifyAttempt === 1) {
+            return {
+              passed: false,
+              gates: [{ name: 'lint', passed: false, output: 'lint failed' }],
+              missingParams: [],
+            };
+          }
           return {
-            passed: false,
-            gates: [{ name: 'lint', passed: false, output: 'lint failed' }],
+            passed: true,
+            gates: [{ name: 'lint', passed: true, output: 'ok' }],
             missingParams: [],
           };
-        }
-        return {
-          passed: true,
-          gates: [{ name: 'lint', passed: true, output: 'ok' }],
-          missingParams: [],
-        };
-      },
-      openPrImpl: async () => 'https://github.com/example/n8n-nodes-searchapi/pull/42',
-    });
+        },
+        openPrImpl: async () => 'https://github.com/example/n8n-nodes-searchapi/pull/42',
+      });
 
-    assert.equal(prAudit.status, 'pr_opened');
-    assert.equal(prAudit.attempts, 2);
-    assert.deepEqual(prAudit.modelsUsed, ['anthropic/claude-haiku-4.5', 'anthropic/claude-sonnet-4.5']);
-    assert.equal(prAudit.prUrl, 'https://github.com/example/n8n-nodes-searchapi/pull/42');
+      assert.equal(prAudit.status, 'pr_opened');
+      assert.equal(prAudit.attempts, 2);
+      assert.deepEqual(prAudit.modelsUsed, ['anthropic/claude-haiku-4.5', 'anthropic/claude-sonnet-4.5']);
+      assert.equal(prAudit.prUrl, 'https://github.com/example/n8n-nodes-searchapi/pull/42');
+      assert.ok(capturedUserPrompts[1]?.includes('Plan Generated In Previous Attempt'));
+      assert.ok(capturedUserPrompts[1]?.includes('lint failed'));
+    } finally {
+      rmSync(prRepoDir, { recursive: true, force: true });
+    }
   } finally {
     rmSync(repoDir, { recursive: true, force: true });
     rmSync(cacheDir, { recursive: true, force: true });
@@ -240,27 +291,12 @@ test('runSyncLoop records aborted_budget_exceeded audit and cleans working tree 
       if (url.includes('searchapi.io/docs/')) {
         return new Response('', { status: 200 });
       }
-      const body = JSON.parse(String(init?.body ?? '{}')) as { model: string };
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        model: string;
+        response_format?: { json_schema?: { name?: string } };
+      };
       return new Response(
-        JSON.stringify({
-          model: body.model,
-          choices: [
-            {
-              message: {
-                content: JSON.stringify({
-                  summary: 'Attempt 1',
-                  riskFlags: [],
-                  files: [
-                    { path: 'nodes/SearchApi/engines/google_finance.ts', content: 'export const broken = true;' },
-                    { path: 'nodes/SearchApi/engines/index.ts', content: 'export const mutated = true;' },
-                    { path: 'test/google_finance.test.mjs', content: '// orphan test' },
-                  ],
-                }),
-              },
-            },
-          ],
-          usage: { prompt_tokens: 100, completion_tokens: 50, cost: 0.01 },
-        }),
+        JSON.stringify(buildOpenRouterLlmResponseForSchema(body, 'Attempt 1', 0.01)),
         { status: 200 },
       );
     };
@@ -350,26 +386,12 @@ test('runSyncLoop aborts with cost_spike_10x alert, cleans working tree, skips P
         webhookRequests.push({ url, body: String(init?.body ?? '') });
         return new Response('ok', { status: 200 });
       }
-      const body = JSON.parse(String(init?.body ?? '{}')) as { model: string };
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        model: string;
+        response_format?: { json_schema?: { name?: string } };
+      };
       return new Response(
-        JSON.stringify({
-          model: body.model,
-          choices: [
-            {
-              message: {
-                content: JSON.stringify({
-                  summary: 'Attempt 1',
-                  riskFlags: [],
-                  files: [
-                    { path: 'nodes/SearchApi/engines/google_finance.ts', content: 'export const spiked = true;' },
-                    { path: 'nodes/SearchApi/engines/index.ts', content: 'export const mutated = true;' },
-                  ],
-                }),
-              },
-            },
-          ],
-          usage: { prompt_tokens: 1000, completion_tokens: 500, cost: 0.2 },
-        }),
+        JSON.stringify(buildOpenRouterLlmResponseForSchema(body, 'Attempt 1', 0.2)),
         { status: 200 },
       );
     };
@@ -453,18 +475,22 @@ test('runSyncLoop resets orphan files between retries and on aborted_gate_failur
         return new Response('', { status: 200 });
       }
       llmCallCount += 1;
-      const body = JSON.parse(String(init?.body ?? '{}')) as { model: string };
-      const files =
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        model: string;
+        response_format?: { json_schema?: { name?: string } };
+      };
+      const payload =
         llmCallCount === 1
-          ? [
-              { path: 'nodes/SearchApi/engines/google_finance.ts', content: 'export const v1 = 1;' },
-              { path: 'test/google_finance.test.mjs', content: '// broken orphan test' },
-            ]
-          : [{ path: 'nodes/SearchApi/engines/google_finance.ts', content: 'export const v2 = 2;' }];
+          ? createSampleGoogleFinancePlan('sync')
+          : {
+              summary: 'sync',
+              riskFlags: [],
+              files: [{ path: 'nodes/SearchApi/engines/google_finance.ts', content: 'export const v2 = 2;' }],
+            };
       return new Response(
         JSON.stringify({
           model: body.model,
-          choices: [{ message: { content: JSON.stringify({ summary: 'sync', riskFlags: [], files }) } }],
+          choices: [{ message: { content: JSON.stringify(payload) } }],
           usage: { prompt_tokens: 50, completion_tokens: 20, cost: 0.005 },
         }),
         { status: 200 },
@@ -509,7 +535,7 @@ test('runSyncLoop resets orphan files between retries and on aborted_gate_failur
   }
 });
 
-test('runSyncLoop passes sharedContextPrompt on initial attempt and repair retries', async () => {
+test('runSyncLoop passes sharedContextPrompt on initial attempt and v3 repair retries', async () => {
   const repoDir = createFakeTargetRepo();
   const cacheDir = mkdtempSync(join(tmpdir(), 'loop-prefix-cache-'));
   const auditLogDir = mkdtempSync(join(tmpdir(), 'loop-prefix-audit-'));
@@ -517,6 +543,11 @@ test('runSyncLoop passes sharedContextPrompt on initial attempt and repair retri
   let verifyAttempt = 0;
 
   try {
+    writeFileSync(
+      join(repoDir, 'nodes', 'SearchApi', 'shared', 'groups.ts'),
+      `export const ENGINE_GROUPS = [{ name: 'Google', value: 'googleSearch', engines: ['google'] }];`,
+    );
+
     const fakeFetch: typeof fetch = async (input, init) => {
       const url = String(input);
       if (url.includes('openapi/google_finance.yaml')) {
@@ -530,27 +561,12 @@ test('runSyncLoop passes sharedContextPrompt on initial attempt and repair retri
       }
       const body = JSON.parse(String(init?.body ?? '{}')) as {
         model: string;
+        response_format?: { json_schema?: { name?: string } };
         messages: Array<{ role: string; content: unknown }>;
       };
       capturedSystemBlocks.push(body.messages.find((message) => message.role === 'system')?.content);
       return new Response(
-        JSON.stringify({
-          model: body.model,
-          choices: [
-            {
-              message: {
-                content: JSON.stringify({
-                  summary: 'Add google_finance',
-                  riskFlags: [],
-                  files: [
-                    { path: 'nodes/SearchApi/engines/google_finance.ts', content: 'export const google_finance = {};' },
-                  ],
-                }),
-              },
-            },
-          ],
-          usage: { prompt_tokens: 100, completion_tokens: 50, cost: 0.005 },
-        }),
+        JSON.stringify(buildOpenRouterLlmResponseForSchema(body)),
         { status: 200 },
       );
     };
@@ -561,7 +577,7 @@ test('runSyncLoop passes sharedContextPrompt on initial attempt and repair retri
       TARGET_REPO_PATH: repoDir,
       CACHE_DIR: cacheDir,
       AUDIT_LOG_DIR: auditLogDir,
-      MAX_RETRIES: '1',
+      MAX_RETRIES: '2',
     });
 
     const audit = await runSyncLoop({
@@ -582,7 +598,7 @@ test('runSyncLoop passes sharedContextPrompt on initial attempt and repair retri
     assert.deepEqual(capturedSystemBlocks[0], capturedSystemBlocks[1]);
     const blocks = capturedSystemBlocks[0] as Array<{ type: string; text: string; cache_control?: { type: string } }>;
     assert.equal(blocks.length, 2);
-    assert.ok(blocks[1]?.text.includes('test/bing-pagination.test.mjs'));
+    assert.ok(blocks[1]?.text.includes('Existing ENGINE_GROUPS Directory'));
     assert.deepEqual(blocks[1]?.cache_control, { type: 'ephemeral' });
   } finally {
     rmSync(repoDir, { recursive: true, force: true });
@@ -736,7 +752,7 @@ test('runSyncLoop applies compact output with deterministic catalog patching and
   let prWrittenFiles: string[] = [];
 
   try {
-    const fakeFetch: typeof fetch = async (input) => {
+    const fakeFetch: typeof fetch = async (input, init) => {
       const url = String(input);
       if (url.includes('openapi/google_finance.yaml')) {
         return new Response(
@@ -747,29 +763,12 @@ test('runSyncLoop applies compact output with deterministic catalog patching and
       if (url.includes('searchapi.io/docs/')) {
         return new Response('', { status: 200 });
       }
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        model: string;
+        response_format?: { json_schema?: { name?: string } };
+      };
       return new Response(
-        JSON.stringify({
-          model: 'anthropic/claude-haiku-4.5',
-          choices: [
-            {
-              message: {
-                content: JSON.stringify({
-                  summary: 'Add google_finance',
-                  riskFlags: [],
-                  catalog: {
-                    groupValue: 'googleSearch',
-                    groupName: 'Google',
-                    action: 'Search Google Finance',
-                    description: 'Get stock quotes',
-                  },
-                  engineFile: 'export const google_finance = {};',
-                  testFile: '// test google_finance',
-                }),
-              },
-            },
-          ],
-          usage: { prompt_tokens: 100, completion_tokens: 50, cost: 0.005 },
-        }),
+        JSON.stringify(buildOpenRouterLlmResponseForSchema(body)),
         { status: 200 },
       );
     };
@@ -821,6 +820,225 @@ test('runSyncLoop applies compact output with deterministic catalog patching and
       readFileSync(join(repoDir, 'nodes', 'SearchApi', 'shared', 'actions.ts'), 'utf8').includes(
         'google_finance: { action: "Search Google Finance", description: "Get stock quotes" },',
       ),
+    );
+    assert.ok(
+      readFileSync(join(repoDir, 'nodes', 'SearchApi', 'engines', 'google_finance.ts'), 'utf8').includes(
+        'export const google_finance = {',
+      ),
+    );
+    assert.ok(
+      readFileSync(join(repoDir, 'test', 'google_finance.test.mjs'), 'utf8').startsWith(
+        '// @generated by searchapi-n8n-sync-loop',
+      ),
+    );
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(cacheDir, { recursive: true, force: true });
+    rmSync(auditLogDir, { recursive: true, force: true });
+  }
+});
+
+test('runSyncLoop patches eligible existing engine via AST in v3 mode and preserves hand-written test', async () => {
+  const repoDir = createFakeTargetRepo();
+  const cacheDir = mkdtempSync(join(tmpdir(), 'loop-ast-drift-cache-'));
+  const auditLogDir = mkdtempSync(join(tmpdir(), 'loop-ast-drift-audit-'));
+  let capturedSchemaName = '';
+  let capturedUserPrompt = '';
+
+  const eligibleEngineSource = `import { INodeProperties, INodePropertyOptions } from 'n8n-workflow';
+
+const displayOptions = {
+  show: {
+    resource: ['google_jobs'],
+  },
+};
+
+const resource: INodePropertyOptions = {
+  name: 'Google Jobs',
+  value: 'google_jobs',
+};
+
+const properties: INodeProperties[] = [
+  {
+    displayName: 'Query',
+    name: 'q',
+    type: 'string',
+    required: true,
+    default: '',
+    displayOptions,
+    routing: { request: { qs: { q: '={{$value}}' } } },
+  },
+  {
+    displayName: 'Filters',
+    name: 'filters',
+    type: 'collection',
+    placeholder: 'Add Filters',
+    default: {},
+    options: [
+      {
+        displayName: 'Job Type',
+        name: 'job_type',
+        type: 'string',
+        default: '',
+        routing: { request: { qs: { job_type: '={{$value}}' } } },
+      },
+    ],
+    displayOptions,
+  },
+];
+
+export const google_jobs = {
+  resource,
+  properties,
+  docsUrl: 'https://www.searchapi.io/docs/google-jobs',
+};
+`;
+
+  try {
+    writeFileSync(join(repoDir, 'nodes', 'SearchApi', 'engines', 'google_jobs.ts'), eligibleEngineSource);
+    writeFileSync(join(repoDir, 'test', 'google_jobs.test.mjs'), '// hand-written test');
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes('openapi/google_jobs.yaml')) {
+        return new Response(
+          `openapi: 3.0.0\ninfo:\n  title: Google Jobs API\npaths:\n  /search:\n    get:\n      parameters:\n        - name: q\n          in: query\n          required: true\n          schema:\n            type: string\n        - name: job_type\n          in: query\n          required: false\n          schema:\n            type: string\n        - name: lrad\n          in: query\n          required: false\n          schema:\n            type: number\n`,
+          { status: 200 },
+        );
+      }
+      if (url.includes('searchapi.io/docs/')) {
+        return new Response('', { status: 200 });
+      }
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        model: string;
+        response_format?: { json_schema?: { name?: string } };
+        messages: Array<{ role: string; content: unknown }>;
+      };
+      capturedSchemaName = body.response_format?.json_schema?.name ?? '';
+      capturedUserPrompt = String(body.messages.find((message) => message.role === 'user')?.content ?? '');
+      return new Response(
+        JSON.stringify({
+          model: body.model,
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  summary: 'Add lrad to google_jobs',
+                  riskFlags: [],
+                  resourceDisplayName: 'Google Jobs',
+                  catalog: null,
+                  params: [
+                    {
+                      name: 'lrad',
+                      displayName: 'Location Radius',
+                      description: 'Radius in kilometers.',
+                      bucket: 'filters',
+                      collectionDisplayName: 'Filters',
+                      placeholder: null,
+                      omitWhenZero: false,
+                      optionLabels: null,
+                    },
+                  ],
+                }),
+              },
+            },
+          ],
+          usage: { prompt_tokens: 60, completion_tokens: 30, cost: 0.002 },
+        }),
+        { status: 200 },
+      );
+    };
+
+    const config = loadConfig({
+      LOOP_ENABLED: 'true',
+      OPENROUTER_API_KEY: 'test-key',
+      TARGET_REPO_PATH: repoDir,
+      CACHE_DIR: cacheDir,
+      AUDIT_LOG_DIR: auditLogDir,
+    });
+
+    const audit = await runSyncLoop({
+      config,
+      targetEngine: 'google_jobs',
+      dryRun: true,
+      fetchImpl: fakeFetch,
+      verifyImpl: () => ({
+        passed: true,
+        gates: [{ name: 'lint', passed: true, output: 'ok' }],
+        missingParams: [],
+      }),
+    });
+
+    assert.equal(audit.status, 'verified_dry_run');
+    assert.equal(capturedSchemaName, 'engine_plan');
+    assert.ok(capturedUserPrompt.includes('lrad'));
+    assert.ok(capturedUserPrompt.includes('filters ("Filters"): [job_type]'));
+    assert.ok(!capturedUserPrompt.includes('"name": "q"'));
+
+    const updatedEngine = readFileSync(join(repoDir, 'nodes', 'SearchApi', 'engines', 'google_jobs.ts'), 'utf8');
+    assert.ok(updatedEngine.includes("name: 'lrad'"));
+    assert.ok(updatedEngine.includes("displayName: 'Job Type'"));
+    assert.equal(readFileSync(join(repoDir, 'test', 'google_jobs.test.mjs'), 'utf8'), '// hand-written test');
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(cacheDir, { recursive: true, force: true });
+    rmSync(auditLogDir, { recursive: true, force: true });
+  }
+});
+
+test('runSyncLoop gracefully handles a mock llmClient returning files directly without plan', async () => {
+  const repoDir = createFakeTargetRepo();
+  const cacheDir = mkdtempSync(join(tmpdir(), 'loop-mock-files-cache-'));
+  const auditLogDir = mkdtempSync(join(tmpdir(), 'loop-mock-files-audit-'));
+
+  try {
+    const config = loadConfig({
+      LOOP_ENABLED: 'true',
+      TARGET_REPO_PATH: repoDir,
+      CACHE_DIR: cacheDir,
+      AUDIT_LOG_DIR: auditLogDir,
+    });
+
+    const audit = await runSyncLoop({
+      config,
+      targetEngine: 'google_finance',
+      dryRun: true,
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.includes('openapi/google_finance.yaml')) {
+          return new Response(
+            `openapi: 3.0.0\ninfo:\n  title: Google Finance\npaths:\n  /search:\n    get:\n      parameters:\n        - name: q\n          in: query\n          required: true\n          schema:\n            type: string\n`,
+            { status: 200 },
+          );
+        }
+        return new Response('', { status: 200 });
+      },
+      llmClient: {
+        totalSpentUsd: 0.001,
+        generateFiles: async () => ({
+          rawText: '{}',
+          model: 'mock-model',
+          usage: { promptTokens: 10, completionTokens: 10, cachedTokens: 0, costUsd: 0.001 },
+          parsed: {
+            summary: 'Mock files',
+            riskFlags: [],
+            files: [
+              { path: 'nodes/SearchApi/engines/google_finance.ts', content: 'export const google_finance = {};' },
+            ],
+          },
+        }),
+      },
+      verifyImpl: () => ({
+        passed: true,
+        gates: [{ name: 'lint', passed: true, output: 'ok' }],
+        missingParams: [],
+      }),
+    });
+
+    assert.equal(audit.status, 'verified_dry_run');
+    assert.equal(
+      readFileSync(join(repoDir, 'nodes', 'SearchApi', 'engines', 'google_finance.ts'), 'utf8'),
+      'export const google_finance = {};',
     );
   } finally {
     rmSync(repoDir, { recursive: true, force: true });

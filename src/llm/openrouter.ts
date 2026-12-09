@@ -1,6 +1,8 @@
 import { assertWithinBudget } from '../config.js';
+import { ENGINE_PLAN_SCHEMA } from '../generator/plan-schema.js';
 import { ENGINE_SYNC_PATCH_SCHEMA } from './schema.js';
 import {
+  DEFAULT_LLM_GENERATION_MODE,
   parseGeneratedFileSet,
   type GeneratedFileSet,
   type LlmClient,
@@ -19,6 +21,7 @@ const APP_TITLE_HEADER = 'searchapi-n8n-sync-loop';
 const DETERMINISTIC_TEMPERATURE = 0;
 const JSON_SCHEMA_RESPONSE_FORMAT = 'json_schema';
 const ENGINE_SYNC_PATCH_SCHEMA_NAME = 'engine_sync_patch';
+const ENGINE_PLAN_SCHEMA_NAME = 'engine_plan';
 const SYSTEM_ROLE = 'system';
 const USER_ROLE = 'user';
 const TEXT_CONTENT_TYPE = 'text';
@@ -89,6 +92,13 @@ export class OpenRouterClient implements LlmClient {
           },
         ];
 
+    const mode = params.mode ?? DEFAULT_LLM_GENERATION_MODE;
+    const isPlanMode = mode === 'plan';
+    const responseFormatSchemaName = isPlanMode
+      ? ENGINE_PLAN_SCHEMA_NAME
+      : ENGINE_SYNC_PATCH_SCHEMA_NAME;
+    const responseFormatSchema = isPlanMode ? ENGINE_PLAN_SCHEMA : ENGINE_SYNC_PATCH_SCHEMA;
+
     const response = await this.fetchImpl(`${this.baseUrl}${CHAT_COMPLETIONS_PATH}`, {
       method: HTTP_METHOD_POST,
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
@@ -105,9 +115,9 @@ export class OpenRouterClient implements LlmClient {
         response_format: {
           type: JSON_SCHEMA_RESPONSE_FORMAT,
           json_schema: {
-            name: ENGINE_SYNC_PATCH_SCHEMA_NAME,
+            name: responseFormatSchemaName,
             strict: true,
-            schema: ENGINE_SYNC_PATCH_SCHEMA,
+            schema: responseFormatSchema,
           },
         },
         usage: { include: true },
@@ -128,7 +138,7 @@ export class OpenRouterClient implements LlmClient {
 
     const payload = (await response.json()) as OpenRouterApiResponse;
     const rawText = payload.choices?.[0]?.message?.content ?? '';
-    const parsed = parseGeneratedFileSet(rawText, OPENROUTER_PROVIDER_LABEL, params.engine);
+    const parsed = parseGeneratedFileSet(rawText, OPENROUTER_PROVIDER_LABEL, params.engine, mode);
 
     const costUsd = payload.usage?.cost;
     if (typeof costUsd !== 'number' || !Number.isFinite(costUsd) || costUsd < 0) {

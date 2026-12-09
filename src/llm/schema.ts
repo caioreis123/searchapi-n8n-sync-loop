@@ -1,3 +1,5 @@
+import type { EnginePlan } from '../generator/plan-schema.js';
+
 export interface CatalogRegistration {
   groupValue: string;
   groupName: string;
@@ -17,6 +19,7 @@ export interface GeneratedFileSet {
   catalog?: CatalogRegistration | null;
   engineFile?: string;
   testFile?: string;
+  plan?: EnginePlan;
 }
 
 const ENGINES_DIR_PREFIX = 'nodes/SearchApi/engines';

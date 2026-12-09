@@ -225,6 +225,7 @@ test('runReplayEvals completes remaining cases when one case errors in a real gi
     spawnSync('git', ['add', '.'], { cwd: gitRepoDir });
     spawnSync('git', ['commit', '-m', 'init'], { cwd: gitRepoDir });
 
+    let requestedSchemaName = '';
     const fakeFetch: typeof fetch = async (input, init) => {
       const url = String(input);
       if (url.includes('openapi/google_news.yaml')) {
@@ -239,7 +240,11 @@ test('runReplayEvals completes remaining cases when one case errors in a real gi
       if (url.includes('searchapi.io/docs/')) {
         return new Response('', { status: 200 });
       }
-      const body = JSON.parse(String(init?.body ?? '{}')) as { model: string };
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        model: string;
+        response_format?: { json_schema?: { name?: string } };
+      };
+      requestedSchemaName = body.response_format?.json_schema?.name ?? '';
       return new Response(
         JSON.stringify({
           model: body.model,
@@ -249,10 +254,23 @@ test('runReplayEvals completes remaining cases when one case errors in a real gi
                 content: JSON.stringify({
                   summary: 'Add google_jobs',
                   riskFlags: [],
-                  files: [
+                  resourceDisplayName: 'Google Jobs',
+                  catalog: {
+                    groupValue: 'googleSearch',
+                    groupName: 'Google',
+                    action: 'Search Google Jobs',
+                    description: 'Get job listings',
+                  },
+                  params: [
                     {
-                      path: 'nodes/SearchApi/engines/google_jobs.ts',
-                      content: `export const google_jobs = [{ routing: { request: { qs: { q: '={{$value}}' } } } }];`,
+                      name: 'q',
+                      displayName: 'Query',
+                      description: 'Job search query.',
+                      bucket: 'top_level',
+                      collectionDisplayName: null,
+                      placeholder: null,
+                      omitWhenZero: false,
+                      optionLabels: null,
                     },
                   ],
                 }),
@@ -296,6 +314,7 @@ test('runReplayEvals completes remaining cases when one case errors in a real gi
     assert.equal(savedResults[0]?.engine, 'google_news');
     assert.equal(savedResults[0]?.passedGates, false);
     assert.equal(savedResults[0]?.paramPrecision, 0);
+    assert.equal(requestedSchemaName, 'engine_plan');
     assert.equal(savedResults[1]?.engine, 'google_jobs');
     assert.equal(savedResults[1]?.passedGates, true);
     assert.equal(savedResults[1]?.paramRecall, 1);

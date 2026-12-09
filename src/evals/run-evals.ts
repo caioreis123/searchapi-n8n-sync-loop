@@ -6,13 +6,15 @@ import ts from 'typescript';
 import type { LoopConfig } from '../config.js';
 import { IGNORED_EXTRA_PARAMS } from '../detector/drift.js';
 import { extractQueryParamsFromEngineSource, inspectTargetRepo } from '../detector/inspect-repo.js';
+import { emitEngineFile } from '../generator/emit-engine.js';
+import { emitEngineTestFile } from '../generator/emit-test.js';
 import { AnthropicBatchClient } from '../llm/anthropic-batch.js';
 import type { GenerationPrompts } from '../llm/prompt.js';
 import { resolveGeneratedFiles } from '../llm/schema.js';
 import { fetchOpenApiSpecs } from '../openapi/discover.js';
 import type { EngineSpec } from '../openapi/parse.js';
 import { applyGeneratedFiles, patchCatalogFiles } from '../runner/apply.js';
-import { buildEnginePromptsForRepo, runSyncLoop } from '../runner/loop.js';
+import { buildPlanPromptsForRepo, runSyncLoop } from '../runner/loop.js';
 import { runVerificationGates } from '../runner/verify.js';
 import { REPLAY_EVAL_FIXTURES, type EvalFixture } from './fixtures.js';
 
@@ -330,7 +332,7 @@ async function runBatchEvalsForModel(options: {
         throw new Error(`OpenAPI spec not found for engine "${fixture.engine}".`);
       }
       const repoEngines = inspectTargetRepo(prepared.worktreeDir);
-      const prompts = buildEnginePromptsForRepo({
+      const prompts = buildPlanPromptsForRepo({
         targetRepoPath: prepared.worktreeDir,
         spec,
         repoEngines,
@@ -372,6 +374,7 @@ async function runBatchEvalsForModel(options: {
       preparedCases.map((entry) => ({
         customId: entry.customId,
         model: options.model,
+        mode: 'plan' as const,
         systemPrompt: entry.prompts.systemPrompt,
         sharedContextPrompt: entry.prompts.sharedContextPrompt,
         userPrompt: entry.prompts.userPrompt,
@@ -396,7 +399,25 @@ async function runBatchEvalsForModel(options: {
       }
 
       try {
-        const filesToApply = resolveGeneratedFiles(itemResult.parsed, entry.fixture.engine);
+        let filesToApply: Array<{ path: string; content: string }>;
+        if (itemResult.parsed.plan) {
+          const emittedEngine = emitEngineFile(entry.spec, itemResult.parsed.plan, {
+            targetRepoPath: entry.prepared.worktreeDir,
+          });
+          const emittedTest = emitEngineTestFile(entry.spec, emittedEngine.params);
+          filesToApply = [
+            {
+              path: `${NODES_DIR_NAME}/${SEARCH_API_DIR_NAME}/${ENGINES_DIR_NAME}/${entry.fixture.engine}${TYPESCRIPT_EXTENSION}`,
+              content: emittedEngine.content,
+            },
+            {
+              path: `${TEST_DIR_NAME}/${entry.fixture.engine}${TEST_EXTENSION}`,
+              content: emittedTest,
+            },
+          ];
+        } else {
+          filesToApply = resolveGeneratedFiles(itemResult.parsed, entry.fixture.engine);
+        }
         applyGeneratedFiles(entry.prepared.worktreeDir, entry.fixture.engine, filesToApply);
         if (itemResult.parsed.catalog) {
           patchCatalogFiles(entry.prepared.worktreeDir, entry.fixture.engine, itemResult.parsed.catalog);

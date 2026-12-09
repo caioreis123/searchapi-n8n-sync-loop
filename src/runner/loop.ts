@@ -12,9 +12,23 @@ import { inspectTargetRepo, type RepoEngineInfo } from '../detector/inspect-repo
 import { detectDrift } from '../detector/drift.js';
 import { OpenRouterClient } from '../llm/openrouter.js';
 import { ClaudeCliClient } from '../llm/claude-cli.js';
-import type { LlmClient } from '../llm/types.js';
-import { buildGenerationPrompts, buildRepairPrompt, type GenerationPrompts } from '../llm/prompt.js';
+import type { LlmClient, LlmGenerationMode } from '../llm/types.js';
+import {
+  buildGenerationPrompts,
+  buildPlanPrompts,
+  buildPlanRepairPrompt,
+  buildRepairPrompt,
+  type ExistingCollectionSummary,
+  type GenerationPrompts,
+} from '../llm/prompt.js';
 import { resolveGeneratedFiles } from '../llm/schema.js';
+import { emitEngineFile } from '../generator/emit-engine.js';
+import { emitEngineTestFile, shouldWriteGeneratedTest } from '../generator/emit-test.js';
+import {
+  inspectExistingEngineForPatch,
+  patchExistingEngineFile,
+  type AstPatchEligibility,
+} from '../generator/patch-engine.js';
 import type { EngineSpec } from '../openapi/parse.js';
 import { applyGeneratedFiles, getAllowedFilePaths, patchCatalogFiles } from './apply.js';
 import {
@@ -31,12 +45,16 @@ const ENGINE_FAMILY_SEPARATOR = '_';
 const MAX_SIBLING_FILES = 2;
 const JSON_INDENT_SPACES = 2;
 const UTF8_ENCODING = 'utf8';
-const ENGINES_INDEX_PATH = 'nodes/SearchApi/engines/index.ts';
+const ENGINES_DIR_PREFIX = 'nodes/SearchApi/engines';
+const TYPESCRIPT_EXTENSION = '.ts';
+const ENGINES_INDEX_PATH = `${ENGINES_DIR_PREFIX}/index.ts`;
 const GROUPS_CATALOG_PATH = 'nodes/SearchApi/shared/groups.ts';
 const ACTIONS_CATALOG_PATH = 'nodes/SearchApi/shared/actions.ts';
 const TEST_EXAMPLE_PATH = 'test/bing-pagination.test.mjs';
 const TEST_DIR_NAME = 'test';
 const TEST_EXTENSION = '.test.mjs';
+const MODE_PLAN: LlmGenerationMode = 'plan';
+const MODE_PATCH: LlmGenerationMode = 'patch';
 const BUDGET_CAP_ERROR_PREFIX = 'Budget cap exceeded';
 
 export interface LoopRunAudit {
@@ -169,6 +187,33 @@ export function buildEnginePromptsForRepo(options: {
   });
 }
 
+export function buildPlanPromptsForRepo(options: {
+  targetRepoPath: string;
+  spec: EngineSpec;
+  repoEngines: Map<string, RepoEngineInfo>;
+  missingParams?: string[];
+  existingCollections?: ExistingCollectionSummary[];
+}): GenerationPrompts {
+  const isDriftUpdate = Array.isArray(options.missingParams) && options.missingParams.length > 0;
+  const siblingFiles = isDriftUpdate
+    ? []
+    : selectSiblingFiles(options.spec.engine, options.repoEngines, options.targetRepoPath);
+  const groupsPath = join(options.targetRepoPath, GROUPS_CATALOG_PATH);
+  const actionsPath = join(options.targetRepoPath, ACTIONS_CATALOG_PATH);
+  const groupsTs = !isDriftUpdate && existsSync(groupsPath) ? readFileSync(groupsPath, UTF8_ENCODING) : '';
+  const actionsTs = !isDriftUpdate && existsSync(actionsPath) ? readFileSync(actionsPath, UTF8_ENCODING) : '';
+
+  return buildPlanPrompts({
+    spec: options.spec,
+    siblingFiles,
+    groupsTs,
+    actionsTs,
+    targetRepoPath: options.targetRepoPath,
+    missingParams: options.missingParams,
+    existingCollections: options.existingCollections,
+  });
+}
+
 export async function runSyncLoop(options: {
   config: LoopConfig;
   targetEngine?: string;
@@ -217,11 +262,39 @@ export async function runSyncLoop(options: {
     throw new Error(`OpenAPI spec not found for engine "${selectedEngineName}".`);
   }
 
-  const basePrompts = buildEnginePromptsForRepo({
-    targetRepoPath: options.config.targetRepoPath,
-    spec: targetSpec,
-    repoEngines,
-  });
+  const existingEngineInfo = repoEngines.get(selectedEngineName);
+  const driftItem = drift.parameterDrift.find((entry) => entry.engine === selectedEngineName);
+  const missingParams = driftItem?.missingParams ?? [];
+  let existingEngineSource: string | undefined;
+  let astPatchEligibility: AstPatchEligibility | undefined;
+
+  if (existingEngineInfo) {
+    existingEngineSource = readFileSync(join(options.config.targetRepoPath, existingEngineInfo.filePath), UTF8_ENCODING);
+    astPatchEligibility = inspectExistingEngineForPatch(existingEngineSource);
+  }
+
+  const canUseV3 = !existingEngineInfo || (Boolean(astPatchEligibility?.eligible) && missingParams.length > 0);
+  const planPrompts = canUseV3
+    ? buildPlanPromptsForRepo({
+        targetRepoPath: options.config.targetRepoPath,
+        spec: targetSpec,
+        repoEngines,
+        missingParams: existingEngineInfo ? missingParams : undefined,
+        existingCollections: existingEngineInfo ? astPatchEligibility?.existingCollections : undefined,
+      })
+    : undefined;
+
+  let cachedV2Prompts: GenerationPrompts | undefined;
+  const getV2Prompts = (): GenerationPrompts => {
+    if (!cachedV2Prompts) {
+      cachedV2Prompts = buildEnginePromptsForRepo({
+        targetRepoPath: options.config.targetRepoPath,
+        spec: targetSpec,
+        repoEngines,
+      });
+    }
+    return cachedV2Prompts;
+  };
 
   const baselineCostUsd = computeBaselineCostUsd(
     options.config.auditLogDir,
@@ -244,7 +317,8 @@ export async function runSyncLoop(options: {
   const modelsUsed: string[] = [];
   let completedAttempts = 0;
   let totalTokens = 0;
-  let currentUserPrompt = basePrompts.userPrompt;
+  let currentPlanUserPrompt = planPrompts?.userPrompt ?? '';
+  let currentPatchUserPrompt: string | undefined;
   let lastGates: GateResult[] = [];
   let lastSummary = '';
   let lastRiskFlags: string[] = [];
@@ -253,14 +327,23 @@ export async function runSyncLoop(options: {
   try {
     for (let attempt = 0; attempt < totalAttempts; attempt += 1) {
       const model = attempt === 0 ? options.config.primaryModel : options.config.escalationModel;
+      const isFinalRetryFallback = canUseV3 && attempt > 0 && attempt === options.config.maxRetries;
+      const attemptMode: LlmGenerationMode = canUseV3 && !isFinalRetryFallback ? MODE_PLAN : MODE_PATCH;
+      const attemptPrompts = attemptMode === MODE_PLAN ? planPrompts! : getV2Prompts();
+      const userPrompt =
+        attemptMode === MODE_PLAN
+          ? currentPlanUserPrompt
+          : (currentPatchUserPrompt ?? attemptPrompts.userPrompt);
+
       assertWithinBudget(client.totalSpentUsd, effectiveCapUsd);
 
       const response = await client.generateFiles({
         model,
         engine: selectedEngineName,
-        systemPrompt: basePrompts.systemPrompt,
-        sharedContextPrompt: basePrompts.sharedContextPrompt,
-        userPrompt: currentUserPrompt,
+        mode: attemptMode,
+        systemPrompt: attemptPrompts.systemPrompt,
+        sharedContextPrompt: attemptPrompts.sharedContextPrompt,
+        userPrompt,
       });
       modelsUsed.push(model);
       completedAttempts += 1;
@@ -272,7 +355,60 @@ export async function runSyncLoop(options: {
       if (attempt > 0) {
         restoreSnapshot(options.config.targetRepoPath, initialSnapshot);
       }
-      const filesToApply = resolveGeneratedFiles(response.parsed, selectedEngineName);
+
+      let filesToApply: Array<{ path: string; content: string }>;
+      if (response.parsed.plan) {
+        if (!existingEngineInfo) {
+          const emittedEngine = emitEngineFile(targetSpec, response.parsed.plan, {
+            targetRepoPath: options.config.targetRepoPath,
+          });
+          const emittedTest = emitEngineTestFile(targetSpec, emittedEngine.params);
+          filesToApply = [
+            {
+              path: `${ENGINES_DIR_PREFIX}/${selectedEngineName}${TYPESCRIPT_EXTENSION}`,
+              content: emittedEngine.content,
+            },
+            {
+              path: `${TEST_DIR_NAME}/${selectedEngineName}${TEST_EXTENSION}`,
+              content: emittedTest,
+            },
+          ];
+          lastRiskFlags = emittedEngine.riskFlags;
+        } else {
+          const patchedEngine = patchExistingEngineFile(
+            existingEngineSource!,
+            targetSpec,
+            response.parsed.plan,
+            missingParams,
+            { targetRepoPath: options.config.targetRepoPath },
+          );
+          filesToApply = [
+            {
+              path: existingEngineInfo.filePath,
+              content: patchedEngine.content,
+            },
+          ];
+          const engineTestRelativePath = `${TEST_DIR_NAME}/${selectedEngineName}${TEST_EXTENSION}`;
+          const engineTestAbsolutePath = join(options.config.targetRepoPath, engineTestRelativePath);
+          const existingTestContent = existsSync(engineTestAbsolutePath)
+            ? readFileSync(engineTestAbsolutePath, UTF8_ENCODING)
+            : null;
+          if (shouldWriteGeneratedTest(existingTestContent)) {
+            filesToApply.push({
+              path: engineTestRelativePath,
+              content: emitEngineTestFile(targetSpec, patchedEngine.params),
+            });
+          } else {
+            patchedEngine.riskFlags.push(
+              `Existing hand-written test ${engineTestRelativePath} was preserved without modification.`,
+            );
+          }
+          lastRiskFlags = patchedEngine.riskFlags;
+        }
+      } else {
+        filesToApply = resolveGeneratedFiles(response.parsed, selectedEngineName);
+      }
+
       const writtenThisAttempt = applyGeneratedFiles(
         options.config.targetRepoPath,
         selectedEngineName,
@@ -323,11 +459,29 @@ export async function runSyncLoop(options: {
         return successAudit;
       }
 
-      currentUserPrompt = buildRepairPrompt(
-        basePrompts.userPrompt,
-        filesToApply,
-        formatGateFailures(verification.gates),
-      );
+      const gateFailuresText = formatGateFailures(verification.gates);
+      if (attemptMode === MODE_PLAN) {
+        if (response.parsed.plan) {
+          currentPlanUserPrompt = buildPlanRepairPrompt(
+            planPrompts!.userPrompt,
+            response.parsed.plan,
+            gateFailuresText,
+          );
+        } else {
+          currentPlanUserPrompt = buildRepairPrompt(
+            planPrompts!.userPrompt,
+            filesToApply,
+            gateFailuresText,
+          );
+        }
+      } else {
+        const v2Prompts = getV2Prompts();
+        currentPatchUserPrompt = buildRepairPrompt(
+          v2Prompts.userPrompt,
+          filesToApply,
+          gateFailuresText,
+        );
+      }
     }
 
     restoreSnapshot(options.config.targetRepoPath, initialSnapshot);

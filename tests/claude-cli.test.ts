@@ -4,6 +4,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ClaudeCliClient, normalizeClaudeModel, type ClaudeCliExecFn } from '../src/llm/claude-cli.js';
+import { ENGINE_PLAN_SCHEMA } from '../src/generator/plan-schema.js';
 import { ENGINE_SYNC_PATCH_SCHEMA } from '../src/llm/schema.js';
 import { loadConfig } from '../src/config.js';
 import { runSyncLoop } from '../src/runner/loop.js';
@@ -251,11 +252,14 @@ test('runSyncLoop works with ClaudeCliClient passed via llmClient and uses claud
       AUDIT_LOG_DIR: auditLogDir,
     });
 
+    const schemasPassed: string[] = [];
     const client = new ClaudeCliClient({
       maxCostUsd: config.maxCostUsd,
       execImpl: (_command, args) => {
         const modelIndex = args.indexOf('--model');
         modelsPassed.push(args[modelIndex + 1] ?? '');
+        const schemaIndex = args.indexOf('--json-schema');
+        schemasPassed.push(args[schemaIndex + 1] ?? '');
         return {
           status: 0,
           stderr: '',
@@ -264,8 +268,24 @@ test('runSyncLoop works with ClaudeCliClient passed via llmClient and uses claud
             result: JSON.stringify({
               summary: 'Add google_finance',
               riskFlags: [],
-              files: [
-                { path: 'nodes/SearchApi/engines/google_finance.ts', content: 'export const google_finance = {};' },
+              resourceDisplayName: 'Google Finance',
+              catalog: {
+                groupValue: 'googleSearch',
+                groupName: 'Google',
+                action: 'Search Google Finance',
+                description: 'Get financial market data',
+              },
+              params: [
+                {
+                  name: 'q',
+                  displayName: 'Query',
+                  description: 'Ticker symbol.',
+                  bucket: 'top_level',
+                  collectionDisplayName: null,
+                  placeholder: null,
+                  omitWhenZero: false,
+                  optionLabels: null,
+                },
               ],
             }),
             total_cost_usd: 0.01,
@@ -294,6 +314,7 @@ test('runSyncLoop works with ClaudeCliClient passed via llmClient and uses claud
 
     assert.equal(audit.status, 'verified_dry_run');
     assert.deepEqual(modelsPassed, ['haiku']);
+    assert.deepEqual(schemasPassed, [JSON.stringify(ENGINE_PLAN_SCHEMA)]);
     assert.equal(audit.totalCostUsd, 0.01);
   } finally {
     rmSync(repoDir, { recursive: true, force: true });
@@ -374,4 +395,63 @@ test('ClaudeCliClient reads structured_output compact payload with catalog and e
     { path: 'nodes/SearchApi/engines/google_finance.ts', content: 'export const google_finance = [];' },
     { path: 'test/google_finance.test.mjs', content: 'import test from "node:test";' },
   ]);
+});
+
+test('ClaudeCliClient uses ENGINE_PLAN_SCHEMA and returns parsed.plan when mode is plan', async () => {
+  let capturedSchema = '';
+  const planPayload = {
+    summary: 'Add google_finance',
+    riskFlags: ['currency'],
+    resourceDisplayName: 'Google Finance',
+    catalog: {
+      groupValue: 'googleSearch',
+      groupName: 'Google',
+      action: 'Search Google Finance',
+      description: 'Get stock quotes',
+    },
+    params: [
+      {
+        name: 'q',
+        displayName: 'Query',
+        description: 'Stock ticker.',
+        bucket: 'top_level',
+        collectionDisplayName: null,
+        placeholder: null,
+        omitWhenZero: false,
+        optionLabels: null,
+      },
+    ],
+  };
+
+  const client = new ClaudeCliClient({
+    maxCostUsd: TEST_MAX_COST_USD,
+    execImpl: (_command, args) => {
+      const schemaIdx = args.indexOf('--json-schema');
+      capturedSchema = args[schemaIdx + 1] ?? '';
+      return {
+        status: 0,
+        stderr: '',
+        stdout: JSON.stringify({
+          is_error: false,
+          structured_output: planPayload,
+          result: '',
+          total_cost_usd: 0.004,
+          usage: { input_tokens: 90, output_tokens: 45 },
+        }),
+      };
+    },
+  });
+
+  const response = await client.generateFiles({
+    model: 'haiku',
+    engine: 'google_finance',
+    mode: 'plan',
+    systemPrompt: 'sys',
+    userPrompt: 'usr',
+  });
+
+  assert.equal(capturedSchema, JSON.stringify(ENGINE_PLAN_SCHEMA));
+  assert.deepEqual(response.parsed.plan, planPayload);
+  assert.equal(response.parsed.summary, 'Add google_finance');
+  assert.deepEqual(response.parsed.files, []);
 });
