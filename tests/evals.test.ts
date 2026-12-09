@@ -70,9 +70,12 @@ test('renderScorecardMarkdown renders a comparison table grouped by model', () =
   ]);
 
   assert.match(markdown, /\| Group Match \|/);
+  assert.match(markdown, /\| Est\. Batch \(50%\) \|/);
+  assert.match(markdown, /## Per-Model Summary/);
   assert.match(markdown, /anthropic\/claude-haiku-4\.5/);
   assert.match(markdown, /anthropic\/claude-sonnet-4\.5/);
   assert.match(markdown, /\$0\.0150/);
+  assert.match(markdown, /\$0\.0075/);
   assert.match(markdown, /\| PASS \| PASS \|/);
   assert.match(markdown, /\| PASS \| FAIL \|/);
 });

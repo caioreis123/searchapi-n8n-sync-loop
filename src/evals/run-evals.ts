@@ -205,12 +205,14 @@ export function stripEngineFromCatalog(worktreeDir: string, engine: string): voi
   }
 }
 
+const BATCH_DISCOUNT_MULTIPLIER = 0.5;
+
 export function renderScorecardMarkdown(results: EvalCaseResult[]): string {
   const header = [
     '# Replay Eval Scorecard',
     '',
-    '| Model | Engine | Gates Passed | Group Match | Param Recall | Param Precision | Attempts | Cost (USD) | Duration (ms) |',
-    '|---|---|---|---|---:|---:|---:|---:|---:|',
+    '| Model | Engine | Gates Passed | Group Match | Param Recall | Param Precision | Attempts | Cost (USD) | Est. Batch (50%) | Duration (ms) |',
+    '|---|---|---|---|---:|---:|---:|---:|---:|---:|',
   ];
   const rows = results.map((entry) => {
     const gateLabel = entry.passedGates ? LABEL_PASS : LABEL_FAIL;
@@ -218,9 +220,37 @@ export function renderScorecardMarkdown(results: EvalCaseResult[]): string {
     const recallPercent = (entry.paramRecall * PERCENT_MULTIPLIER).toFixed(PERCENT_PRECISION);
     const precisionPercent = (entry.paramPrecision * PERCENT_MULTIPLIER).toFixed(PERCENT_PRECISION);
     const formattedCost = entry.costUsd.toFixed(USD_PRECISION);
-    return `| \`${entry.model}\` | \`${entry.engine}\` | ${gateLabel} | ${groupMatchLabel} | ${recallPercent}% | ${precisionPercent}% | ${entry.attempts} | $${formattedCost} | ${entry.durationMs} |`;
+    const formattedBatchCost = (entry.costUsd * BATCH_DISCOUNT_MULTIPLIER).toFixed(USD_PRECISION);
+    return `| \`${entry.model}\` | \`${entry.engine}\` | ${gateLabel} | ${groupMatchLabel} | ${recallPercent}% | ${precisionPercent}% | ${entry.attempts} | $${formattedCost} | $${formattedBatchCost} | ${entry.durationMs} |`;
   });
-  return [...header, ...rows, ''].join('\n');
+
+  const modelGroups = new Map<string, EvalCaseResult[]>();
+  for (const entry of results) {
+    const list = modelGroups.get(entry.model) ?? [];
+    list.push(entry);
+    modelGroups.set(entry.model, list);
+  }
+
+  const summaryHeader = [
+    '',
+    '## Per-Model Summary',
+    '',
+    '| Model | Gates Passed | Group Match | Total Sync Cost | Avg / Engine | Est. Batch / Engine (50%) | Avg Duration (ms) |',
+    '|---|---|---|---:|---:|---:|---:|',
+  ];
+  const summaryRows = [...modelGroups.entries()].map(([model, entries]) => {
+    const passedCount = entries.filter((item) => item.passedGates).length;
+    const groupMatchCount = entries.filter((item) => item.groupMatch).length;
+    const totalCost = entries.reduce((sum, item) => sum + item.costUsd, 0);
+    const avgCost = entries.length > 0 ? totalCost / entries.length : 0;
+    const avgBatchCost = avgCost * BATCH_DISCOUNT_MULTIPLIER;
+    const avgDuration = entries.length > 0
+      ? Math.round(entries.reduce((sum, item) => sum + item.durationMs, 0) / entries.length)
+      : 0;
+    return `| \`${model}\` | ${passedCount}/${entries.length} | ${groupMatchCount}/${entries.length} | $${totalCost.toFixed(USD_PRECISION)} | $${avgCost.toFixed(USD_PRECISION)} | $${avgBatchCost.toFixed(USD_PRECISION)} | ${avgDuration} |`;
+  });
+
+  return [...header, ...rows, ...summaryHeader, ...summaryRows, ''].join('\n');
 }
 
 interface PreparedEvalWorktree {
