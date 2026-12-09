@@ -162,8 +162,20 @@ Each fixture is stripped from a detached git worktree, regenerated in `--dry-run
 
 **What the numbers show:**
 - **Evals acted on:** Pushing all syntax, OpenAPI types/enums/routing, 20 `n8n-node lint` rules, catalog patching, and `test/<engine>.test.mjs` generation into deterministic TypeScript reduced the LLM's job to a tiny semantic layout plan (`ENGINE_PLAN_SCHEMA`). `haiku` jumped from `40%` to **`100%` on attempt 1** at **`$0.0038` per engine**—**95× cheaper** than v1 `sonnet` (`$0.3619`).
-- **Projected cost for full backlog:** Syncing all `298` missing SearchApi engines on `haiku` drops from `~$108` (v1 `sonnet`) to **`~$1.13` total**.
+- **Projected cost for full backlog:** Syncing all `298` missing SearchApi engines drops from `~$108` (v1 `sonnet`) to **`~$0.22` sync / `~$0.11` batch** on `openai/gpt-6-luna` (a **~980× cost reduction**).
 - **Why `google_ai_overview` is `50%` recall and `google_jobs` is `86% / 75%`:** Both expose real drift between `searchapi.io/openapi/*.yaml` and the hand-authored repo files (`google_ai_overview.ts` has `link` absent from `google_ai_overview.yaml`; `google_jobs.yaml` has `latitude`/`longitude` absent from `google_jobs.ts`, while `google_jobs.ts` has `google_domain` absent from `google_jobs.yaml`).
+
+#### 4-Provider Cross-Vendor Benchmark (v3 + Semantic Plan Gates, OpenRouter, `c25c81f`)
+
+| Model | Gates Passed | Group Match | Total Sync Cost (5 engines) | Avg / Engine | Est. Batch / Engine (50%) | Est. All 298 Engines (Sync / Batch) | Avg Duration (ms) |
+|---|---|---|---:|---:|---:|---:|---:|
+| **`openai/gpt-6-luna`** *(winner)* | **`5/5`** (all attempt 1) | **`5/5`** | **`$0.0037`** | **`$0.0007`** | **`$0.0004`** | **`$0.22` / `$0.11`** | **`12023`** |
+| `anthropic/claude-haiku-5.5` | `5/5` | `5/5` | `$0.0128` | `$0.0026` | `$0.0013` | `$0.77` / `$0.39` | `20729` |
+| `google/gemini-3.1-flash-lite` | `5/5` | `5/5` | `$0.0192` | `$0.0038` | `$0.0019` | `$1.13` / `$0.57` | `13440` |
+| `deepseek/deepseek-v4-flash` | `4/5` (`redfin_search` failed) | `4/5` | `$0.0017` | `$0.0003` | `$0.0002` | — | `22483` |
+
+- **Why `openai/gpt-6-luna` wins for production:** `100%` first-attempt pass rate across all 8 gates (5 repo gates + 3 semantic plan gates), `5/5` exact catalog group match, fastest (`12.0s` avg), and **3.7× cheaper** than `claude-haiku-5.5` (`$0.0007` vs `$0.0026`/engine).
+- **Why semantic gates mattered:** `claude-haiku-5.5` (`google_jobs`, `redfin_search`) and `gemini-3.1-flash-lite` (`redfin_search`) each caught a plan issue on attempt 1 and self-repaired on attempt 2; `deepseek-v4-flash` failed cleanly on `redfin_search` without shipping broken code.
 
 ### Live Drift Scan Snapshot (`npm run detect`, `$0.00` LLM cost)
 
