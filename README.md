@@ -24,16 +24,17 @@ Most of the work—discovering engines, caching OpenAPI specs, sanitizing descri
 1. **Discovery & Sanitized Parsing (`src/openapi/`):** Scrapes public engine slugs from `https://www.searchapi.io/docs/google`, fetches `https://www.searchapi.io/openapi/<engine>.yaml` with `If-None-Match` ETag caching into `.cache/openapi/`, and strips untrusted instruction patterns from descriptions.
 2. **Zero-LLM Drift Detection (`src/detector/`):** Scans `nodes/SearchApi/engines/*.ts` for `routing.request.qs` keys and diffs against parsed OpenAPI specs to report `missingEngines` and `parameterDrift`.
 3. **LLM Adapter & Prompt Builder (`src/llm/`):** Selects `OpenRouterClient` (`LLM_PROVIDER=openrouter`, `/chat/completions` with temperature `0` and JSON response format) or `ClaudeCliClient` (`LLM_PROVIDER=claude-cli`, `claude -p --output-format json` with tools and MCP disabled), injecting 2 sibling engine reference files, catalog files (`index.ts`, `groups.ts`, `actions.ts`), and `test/bing-pagination.test.mjs`.
-4. **Least-Privilege Applier & Hard Verification Gates (`src/runner/apply.ts`, `src/runner/verify.ts`):**
+4. **Least-Privilege Applier & Verification Gates (`src/generator/validate-plan.ts`, `src/runner/apply.ts`, `src/runner/verify.ts`):**
+   - Before writing any files in `plan` mode, runs 3 deterministic semantic plan gates: `catalog-group` (prefix-to-group mapping and camelCase/collision/duplication checks), `omit-when-zero` (blocks `omitWhenZero: true` when `0` is valid), and `ux-quality` (rejects empty/snake_case/placeholder labels, missing `collectionDisplayName`, and single-bucket sprawl across distinct parameter families).
    - Path allowlist restricts writes strictly to:
      - `nodes/SearchApi/engines/<engine>.ts`
      - `nodes/SearchApi/engines/index.ts`
      - `nodes/SearchApi/shared/groups.ts`
      - `nodes/SearchApi/shared/actions.ts`
      - `test/<engine>.test.mjs`
-   - Runs 5 gates: `check:enums --strict` (with an isolated `OPENAPI_DIR`), `npm run lint`, `npm run build`, `npm test`, and `openapi-parity`.
+   - Runs 5 repo verification gates: `check:enums --strict` (with an isolated `OPENAPI_DIR`), `npm run lint`, `npm run build`, `npm test`, and `openapi-parity`.
 5. **Repair Loop & Draft PR Handoff (`src/runner/loop.ts`, `src/handoff/pr.ts`):** Retries up to `MAX_RETRIES` (default `2`), escalates to `OPENROUTER_ESCALATION_MODEL`, writes JSON telemetry to `audit-logs/run-<timestamp>.json`, and opens a Draft PR on `FORK_REPO` via `gh` (never upstream).
-6. **Replay Evals (`src/evals/`):** Strips existing engines in isolated git worktrees and replays generation across models to measure gate pass rate, parameter recall/precision, attempts, cost, and latency.
+6. **Replay Evals (`src/evals/`):** Strips existing engines in isolated git worktrees and replays generation across models (configurable via `--models` or `EVAL_MODELS`) to measure gate pass rate, `Group Match`, parameter recall/precision, attempts, cost, and latency.
 
 ## Safety Controls
 
@@ -72,6 +73,7 @@ npm install
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Base URL for Anthropic Batch API requests. |
 | `OPENROUTER_PRIMARY_MODEL` | `anthropic/claude-haiku-4.5` (or `haiku` for `claude-cli`) | Initial model used on attempt 1. |
 | `OPENROUTER_ESCALATION_MODEL` | `anthropic/claude-sonnet-4.5` (or `sonnet` for `claude-cli`) | Model used on repair retries. |
+| `EVAL_MODELS` | `undefined` | Optional comma-separated model list fallback for `eval` when `--models` is omitted. |
 | `MAX_COST_USD` | `0.50` | Per-run USD spend cap. |
 | `COST_SPIKE_MULTIPLIER` | `10` | Multiplier applied to the historical median baseline cost to compute the spike cap (`> 0`). |
 | `BASELINE_COST_USD` | `undefined` | Optional fallback baseline cost (USD, `> 0`) when `audit-logs/` has no qualifying history yet. |
@@ -95,10 +97,11 @@ LOOP_ENABLED=true LLM_PROVIDER=claude-cli npm run run -- --engine google_finance
 # 3. Run full sync loop and open a Draft PR on FORK_REPO
 LOOP_ENABLED=true FORK_REPO=your-user/n8n-nodes-searchapi npm run run
 
-# 4. Run replay evaluation suite across primary and escalation models
+# 4. Run replay evaluation suite across primary and escalation models (or custom --models)
 OPENROUTER_API_KEY=... npm run eval
 LLM_PROVIDER=claude-cli npm run eval
-ANTHROPIC_API_KEY=... npm run eval -- --batch
+LLM_PROVIDER=claude-cli npm run eval -- --models haiku,sonnet
+ANTHROPIC_API_KEY=... npm run eval -- --batch --models=claude-haiku-4-5-20251001,claude-sonnet-4-5-20250929
 
 # 5. Run unit tests and TypeScript typecheck
 npm test
@@ -126,7 +129,7 @@ The loop applies six cost-control principles across local runs, evals, and CI:
 - `redfin_search` (`medium`)
 - `youtube_comments` (`complex`)
 
-Each fixture is stripped from a detached git worktree, regenerated in `--dry-run` mode, verified against all 5 gates, and scored for parameter recall and precision against the ground-truth engine source. Results are written to `eval-output/scorecard.md` and `eval-output/eval-results.json`.
+Each fixture is stripped from a detached git worktree, regenerated in `--dry-run` mode, verified against all 3 semantic plan gates (`catalog-group`, `omit-when-zero`, `ux-quality`) and 5 repo verification gates, and scored for `Group Match` plus parameter recall and precision against the ground-truth engine source. Pass `--models m1,m2,m3` (or `EVAL_MODELS`) to benchmark any comma-separated list of models. Results are written to `eval-output/scorecard.md` and `eval-output/eval-results.json`.
 
 ### Live Benchmark Results (`SearchApi/n8n-nodes-searchapi@9c6642e`, `LLM_PROVIDER=claude-cli`)
 

@@ -8,6 +8,7 @@ import { IGNORED_EXTRA_PARAMS } from '../detector/drift.js';
 import { extractQueryParamsFromEngineSource, inspectTargetRepo } from '../detector/inspect-repo.js';
 import { emitEngineFile } from '../generator/emit-engine.js';
 import { emitEngineTestFile } from '../generator/emit-test.js';
+import { parseGroupsTsContent, validateEnginePlan } from '../generator/validate-plan.js';
 import { AnthropicBatchClient } from '../llm/anthropic-batch.js';
 import type { GenerationPrompts } from '../llm/prompt.js';
 import { resolveGeneratedFiles } from '../llm/schema.js';
@@ -50,11 +51,22 @@ export interface EvalCaseResult {
   engine: string;
   model: string;
   passedGates: boolean;
+  groupMatch: boolean;
   paramRecall: number;
   paramPrecision: number;
   attempts: number;
   costUsd: number;
   durationMs: number;
+}
+
+export function findEngineGroupValue(groupsTsContent: string, engine: string): string | null {
+  const groups = parseGroupsTsContent(groupsTsContent);
+  for (const group of groups) {
+    if (group.engines.includes(engine)) {
+      return group.value || null;
+    }
+  }
+  return null;
 }
 
 export function computeParamMetrics(
@@ -197,15 +209,16 @@ export function renderScorecardMarkdown(results: EvalCaseResult[]): string {
   const header = [
     '# Replay Eval Scorecard',
     '',
-    '| Model | Engine | Gates Passed | Param Recall | Param Precision | Attempts | Cost (USD) | Duration (ms) |',
-    '|---|---|---|---:|---:|---:|---:|---:|',
+    '| Model | Engine | Gates Passed | Group Match | Param Recall | Param Precision | Attempts | Cost (USD) | Duration (ms) |',
+    '|---|---|---|---|---:|---:|---:|---:|---:|',
   ];
   const rows = results.map((entry) => {
     const gateLabel = entry.passedGates ? LABEL_PASS : LABEL_FAIL;
+    const groupMatchLabel = entry.groupMatch ? LABEL_PASS : LABEL_FAIL;
     const recallPercent = (entry.paramRecall * PERCENT_MULTIPLIER).toFixed(PERCENT_PRECISION);
     const precisionPercent = (entry.paramPrecision * PERCENT_MULTIPLIER).toFixed(PERCENT_PRECISION);
     const formattedCost = entry.costUsd.toFixed(USD_PRECISION);
-    return `| \`${entry.model}\` | \`${entry.engine}\` | ${gateLabel} | ${recallPercent}% | ${precisionPercent}% | ${entry.attempts} | $${formattedCost} | ${entry.durationMs} |`;
+    return `| \`${entry.model}\` | \`${entry.engine}\` | ${gateLabel} | ${groupMatchLabel} | ${recallPercent}% | ${precisionPercent}% | ${entry.attempts} | $${formattedCost} | ${entry.durationMs} |`;
   });
   return [...header, ...rows, ''].join('\n');
 }
@@ -216,6 +229,7 @@ interface PreparedEvalWorktree {
   isolatedAuditDir: string;
   expectedPath: string;
   expectedParams: string[];
+  expectedGroupValue: string | null;
 }
 
 interface PreparedBatchCase {
@@ -234,6 +248,7 @@ function createFailedEvalResult(engine: string, model: string, startedAt: number
     engine,
     model,
     passedGates: false,
+    groupMatch: false,
     paramRecall: 0,
     paramPrecision: 0,
     attempts,
@@ -276,6 +291,16 @@ function setupEvalWorktree(targetRepoPath: string, fixture: EvalFixture): Prepar
       `${fixture.engine}${TYPESCRIPT_EXTENSION}`,
     );
     const expectedParams = extractQueryParamsFromEngineSource(readFileSync(expectedPath, UTF8_ENCODING));
+    const groupsPath = join(
+      worktreeDir,
+      NODES_DIR_NAME,
+      SEARCH_API_DIR_NAME,
+      SHARED_DIR_NAME,
+      GROUPS_FILE_NAME,
+    );
+    const expectedGroupValue = existsSync(groupsPath)
+      ? findEngineGroupValue(readFileSync(groupsPath, UTF8_ENCODING), fixture.engine)
+      : null;
     rmSync(expectedPath);
     stripEngineFromCatalog(worktreeDir, fixture.engine);
 
@@ -285,6 +310,7 @@ function setupEvalWorktree(targetRepoPath: string, fixture: EvalFixture): Prepar
       isolatedAuditDir,
       expectedPath,
       expectedParams,
+      expectedGroupValue,
     };
   } catch (error) {
     if (worktreeCreated) {
@@ -399,8 +425,33 @@ async function runBatchEvalsForModel(options: {
       }
 
       try {
+        const groupsPath = join(
+          entry.prepared.worktreeDir,
+          NODES_DIR_NAME,
+          SEARCH_API_DIR_NAME,
+          SHARED_DIR_NAME,
+          GROUPS_FILE_NAME,
+        );
         let filesToApply: Array<{ path: string; content: string }>;
         if (itemResult.parsed.plan) {
+          const groupsTsContent = existsSync(groupsPath) ? readFileSync(groupsPath, UTF8_ENCODING) : '';
+          const planValidation = validateEnginePlan({
+            spec: entry.spec,
+            plan: itemResult.parsed.plan,
+            groupsTsContent,
+            isNewEngine: true,
+            targetParams: entry.spec.params,
+          });
+          if (!planValidation.passed) {
+            modelResults[entry.fixtureIndex] = createFailedEvalResult(
+              entry.fixture.engine,
+              options.model,
+              entry.startedAt,
+              1,
+              costUsd,
+            );
+            continue;
+          }
           const emittedEngine = emitEngineFile(entry.spec, itemResult.parsed.plan, {
             targetRepoPath: entry.prepared.worktreeDir,
           });
@@ -431,11 +482,18 @@ async function runBatchEvalsForModel(options: {
           ? extractQueryParamsFromEngineSource(readFileSync(entry.prepared.expectedPath, UTF8_ENCODING))
           : [];
         const metrics = computeParamMetrics(entry.prepared.expectedParams, actualParams);
+        const actualGroupValue = existsSync(groupsPath)
+          ? findEngineGroupValue(readFileSync(groupsPath, UTF8_ENCODING), entry.fixture.engine)
+          : null;
+        const groupMatch =
+          entry.prepared.expectedGroupValue !== null &&
+          actualGroupValue === entry.prepared.expectedGroupValue;
 
         modelResults[entry.fixtureIndex] = {
           engine: entry.fixture.engine,
           model: options.model,
           passedGates: verification.passed,
+          groupMatch,
           paramRecall: metrics.recall,
           paramPrecision: metrics.precision,
           attempts: 1,
@@ -530,11 +588,25 @@ export async function runReplayEvals(options: {
             ? extractQueryParamsFromEngineSource(readFileSync(prepared.expectedPath, UTF8_ENCODING))
             : [];
         const metrics = computeParamMetrics(prepared.expectedParams, actualParams);
+        const groupsPath = join(
+          prepared.worktreeDir,
+          NODES_DIR_NAME,
+          SEARCH_API_DIR_NAME,
+          SHARED_DIR_NAME,
+          GROUPS_FILE_NAME,
+        );
+        const actualGroupValue = existsSync(groupsPath)
+          ? findEngineGroupValue(readFileSync(groupsPath, UTF8_ENCODING), fixture.engine)
+          : null;
+        const groupMatch =
+          prepared.expectedGroupValue !== null &&
+          actualGroupValue === prepared.expectedGroupValue;
 
         results.push({
           engine: fixture.engine,
           model,
           passedGates: audit.status === STATUS_VERIFIED_DRY_RUN,
+          groupMatch,
           paramRecall: metrics.recall,
           paramPrecision: metrics.precision,
           attempts: audit.attempts,

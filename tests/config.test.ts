@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadConfig, assertLoopEnabled, assertWithinBudget } from '../src/config.js';
-import { parseCliArgs } from '../src/cli.js';
+import { parseCliArgs, resolveEvalModels } from '../src/cli.js';
 
 test('loadConfig defaults loopEnabled to false and sets safe defaults', () => {
   const config = loadConfig({});
@@ -80,29 +80,67 @@ test('assertWithinBudget throws when spentUsd meets or exceeds maxCostUsd', () =
   assert.throws(() => assertWithinBudget(0.75, 0.5), /Budget cap exceeded/);
 });
 
-test('parseCliArgs supports --engine, --engine=, --dry-run, and --batch and rejects missing or invalid values', () => {
+test('parseCliArgs supports --engine, --engine=, --dry-run, --batch, --models, and --models= and rejects missing or invalid values', () => {
   assert.deepEqual(parseCliArgs(['node', 'cli.ts', 'detect', '--engine', 'google_finance']), {
     command: 'detect',
     targetEngine: 'google_finance',
     dryRun: false,
     batch: false,
+    models: undefined,
   });
   assert.deepEqual(parseCliArgs(['node', 'cli.ts', 'run', '--engine=google_jobs', '--dry-run']), {
     command: 'run',
     targetEngine: 'google_jobs',
     dryRun: true,
     batch: false,
+    models: undefined,
   });
   assert.deepEqual(parseCliArgs(['node', 'cli.ts', 'eval', '--batch']), {
     command: 'eval',
     targetEngine: undefined,
     dryRun: false,
     batch: true,
+    models: undefined,
   });
+  assert.deepEqual(
+    parseCliArgs(['node', 'cli.ts', 'eval', '--models', 'haiku, sonnet ,opus']),
+    {
+      command: 'eval',
+      targetEngine: undefined,
+      dryRun: false,
+      batch: false,
+      models: ['haiku', 'sonnet', 'opus'],
+    },
+  );
+  assert.deepEqual(
+    parseCliArgs(['node', 'cli.ts', 'eval', '--models=anthropic/claude-haiku-4.5,openai/gpt-4o']),
+    {
+      command: 'eval',
+      targetEngine: undefined,
+      dryRun: false,
+      batch: false,
+      models: ['anthropic/claude-haiku-4.5', 'openai/gpt-4o'],
+    },
+  );
 
   assert.throws(() => parseCliArgs(['node', 'cli.ts', 'run', '--engine']), /--engine requires a value/);
   assert.throws(() => parseCliArgs(['node', 'cli.ts', 'run', '--engine', '--dry-run']), /--engine requires a value/);
   assert.throws(() => parseCliArgs(['node', 'cli.ts', 'run', '--engine=']), /--engine= requires a non-empty value/);
   assert.throws(() => parseCliArgs(['node', 'cli.ts', 'run', '--engine', '../evil']), /Invalid engine name/);
   assert.throws(() => parseCliArgs(['node', 'cli.ts', 'run', '--engine=Google-Jobs']), /Invalid engine name/);
+  assert.throws(() => parseCliArgs(['node', 'cli.ts', 'eval', '--models']), /--models requires a value/);
+  assert.throws(() => parseCliArgs(['node', 'cli.ts', 'eval', '--models', '--batch']), /--models requires a value/);
+  assert.throws(() => parseCliArgs(['node', 'cli.ts', 'eval', '--models=']), /--models= requires a non-empty value/);
+  assert.throws(() => parseCliArgs(['node', 'cli.ts', 'eval', '--models', ' , ']), /--models requires at least one model/);
+});
+
+test('resolveEvalModels prefers CLI --models and falls back to EVAL_MODELS env var', () => {
+  assert.deepEqual(resolveEvalModels(['sonnet'], { EVAL_MODELS: 'haiku,opus' }), ['sonnet']);
+  assert.deepEqual(resolveEvalModels(undefined, { EVAL_MODELS: 'haiku, sonnet, opus' }), [
+    'haiku',
+    'sonnet',
+    'opus',
+  ]);
+  assert.equal(resolveEvalModels(undefined, { EVAL_MODELS: '  ' }), undefined);
+  assert.equal(resolveEvalModels(undefined, {}), undefined);
 });

@@ -13,6 +13,7 @@ import {
   stripEngineFromCatalog,
 } from '../src/evals/run-evals.js';
 import { REPLAY_EVAL_FIXTURES } from '../src/evals/fixtures.js';
+import { AnthropicBatchClient } from '../src/llm/anthropic-batch.js';
 
 test('REPLAY_EVAL_FIXTURES defines five real engines from simple to complex', () => {
   assert.equal(REPLAY_EVAL_FIXTURES.length, 5);
@@ -48,6 +49,7 @@ test('renderScorecardMarkdown renders a comparison table grouped by model', () =
       engine: 'google_news',
       model: 'anthropic/claude-haiku-4.5',
       passedGates: true,
+      groupMatch: true,
       paramRecall: 1,
       paramPrecision: 1,
       attempts: 1,
@@ -58,6 +60,7 @@ test('renderScorecardMarkdown renders a comparison table grouped by model', () =
       engine: 'google_news',
       model: 'anthropic/claude-sonnet-4.5',
       passedGates: true,
+      groupMatch: false,
       paramRecall: 1,
       paramPrecision: 1,
       attempts: 1,
@@ -66,10 +69,12 @@ test('renderScorecardMarkdown renders a comparison table grouped by model', () =
     },
   ]);
 
+  assert.match(markdown, /\| Group Match \|/);
   assert.match(markdown, /anthropic\/claude-haiku-4\.5/);
   assert.match(markdown, /anthropic\/claude-sonnet-4\.5/);
   assert.match(markdown, /\$0\.0150/);
-  assert.match(markdown, /PASS/);
+  assert.match(markdown, /\| PASS \| PASS \|/);
+  assert.match(markdown, /\| PASS \| FAIL \|/);
 });
 
 test('stripEngineFromCatalog removes multi-line ENGINE_ACTIONS entries and solitary ENGINE_GROUPS entries cleanly', () => {
@@ -211,7 +216,7 @@ test('runReplayEvals completes remaining cases when one case errors in a real gi
     );
     writeFileSync(
       join(gitRepoDir, 'nodes', 'SearchApi', 'shared', 'groups.ts'),
-      "export const ENGINE_GROUPS = [{ name: 'Google', engines: ['google_news', 'google_jobs'] }];\n",
+      "export const ENGINE_GROUPS = [{ name: 'Google', value: 'googleSearch', engines: ['google_news', 'google_jobs'] }];\n",
     );
     writeFileSync(
       join(gitRepoDir, 'nodes', 'SearchApi', 'shared', 'actions.ts'),
@@ -307,18 +312,280 @@ test('runReplayEvals completes remaining cases when one case errors in a real gi
     const savedResults = JSON.parse(readFileSync(join(outputDir, 'eval-results.json'), 'utf8')) as Array<{
       engine: string;
       passedGates: boolean;
+      groupMatch: boolean;
       paramRecall: number;
       paramPrecision: number;
     }>;
     assert.equal(savedResults.length, 2);
     assert.equal(savedResults[0]?.engine, 'google_news');
     assert.equal(savedResults[0]?.passedGates, false);
+    assert.equal(savedResults[0]?.groupMatch, false);
     assert.equal(savedResults[0]?.paramPrecision, 0);
     assert.equal(requestedSchemaName, 'engine_plan');
     assert.equal(savedResults[1]?.engine, 'google_jobs');
     assert.equal(savedResults[1]?.passedGates, true);
+    assert.equal(savedResults[1]?.groupMatch, true);
     assert.equal(savedResults[1]?.paramRecall, 1);
     assert.equal(savedResults[1]?.paramPrecision, 1);
+  } finally {
+    rmSync(gitRepoDir, { recursive: true, force: true });
+    rmSync(outputDir, { recursive: true, force: true });
+  }
+});
+
+test('runReplayEvals records groupMatch false when fixture registers under a different groupValue', async () => {
+  const gitRepoDir = mkdtempSync(join(tmpdir(), 'eval-groupmatch-repo-'));
+  const outputDir = mkdtempSync(join(tmpdir(), 'eval-groupmatch-out-'));
+
+  try {
+    mkdirSync(join(gitRepoDir, 'nodes', 'SearchApi', 'engines'), { recursive: true });
+    mkdirSync(join(gitRepoDir, 'nodes', 'SearchApi', 'shared'), { recursive: true });
+    mkdirSync(join(gitRepoDir, 'test'), { recursive: true });
+
+    writeFileSync(
+      join(gitRepoDir, 'nodes', 'SearchApi', 'engines', 'redfin_search.ts'),
+      `export const redfin_search = [{ routing: { request: { qs: { q: '={{$value}}' } } } }];`,
+    );
+    writeFileSync(
+      join(gitRepoDir, 'nodes', 'SearchApi', 'engines', 'index.ts'),
+      "export { redfin_search } from './redfin_search';\n",
+    );
+    writeFileSync(
+      join(gitRepoDir, 'nodes', 'SearchApi', 'shared', 'groups.ts'),
+      "export const ENGINE_GROUPS = [{ name: 'Real Estate', value: 'realEstate', engines: ['redfin_search'] }];\n",
+    );
+    writeFileSync(
+      join(gitRepoDir, 'nodes', 'SearchApi', 'shared', 'actions.ts'),
+      "export const ENGINE_ACTIONS = { redfin_search: [] };\n",
+    );
+    writeFileSync(join(gitRepoDir, 'test', 'bing-pagination.test.mjs'), '// example');
+
+    spawnSync('git', ['init'], { cwd: gitRepoDir });
+    spawnSync('git', ['config', 'user.name', 'Test'], { cwd: gitRepoDir });
+    spawnSync('git', ['config', 'user.email', 'test@example.com'], { cwd: gitRepoDir });
+    spawnSync('git', ['add', '.'], { cwd: gitRepoDir });
+    spawnSync('git', ['commit', '-m', 'init'], { cwd: gitRepoDir });
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes('openapi/redfin_search.yaml')) {
+        return new Response(
+          `openapi: 3.0.0\ninfo:\n  title: Redfin Search\npaths:\n  /search:\n    get:\n      parameters:\n        - name: q\n          in: query\n          required: true\n          schema:\n            type: string\n`,
+          { status: 200 },
+        );
+      }
+      if (url.includes('searchapi.io/docs/')) {
+        return new Response('', { status: 200 });
+      }
+      const body = JSON.parse(String(init?.body ?? '{}')) as { model: string };
+      return new Response(
+        JSON.stringify({
+          model: body.model,
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  summary: 'Add redfin_search',
+                  riskFlags: [],
+                  resourceDisplayName: 'Redfin Search',
+                  catalog: {
+                    groupValue: 'propertySearch',
+                    groupName: 'Property Search',
+                    action: 'Search Redfin',
+                    description: 'Search Redfin listings',
+                  },
+                  params: [
+                    {
+                      name: 'q',
+                      displayName: 'Query',
+                      description: 'Search query.',
+                      bucket: 'top_level',
+                      collectionDisplayName: null,
+                      placeholder: null,
+                      omitWhenZero: false,
+                      optionLabels: null,
+                    },
+                  ],
+                }),
+              },
+            },
+          ],
+          usage: { prompt_tokens: 100, completion_tokens: 40, cost: 0.004 },
+        }),
+        { status: 200 },
+      );
+    };
+
+    const config = loadConfig({
+      TARGET_REPO_PATH: gitRepoDir,
+      OPENROUTER_API_KEY: 'test-key',
+    });
+
+    await runReplayEvals({
+      config,
+      models: ['anthropic/claude-haiku-4.5'],
+      fixtures: [{ engine: 'redfin_search', complexity: 'medium' }],
+      outputDir,
+      fetchImpl: fakeFetch,
+      verifyImpl: () => ({
+        passed: true,
+        gates: [{ name: 'lint', passed: true, output: 'ok' }],
+        missingParams: [],
+      }),
+    });
+
+    const savedResults = JSON.parse(readFileSync(join(outputDir, 'eval-results.json'), 'utf8')) as Array<{
+      engine: string;
+      passedGates: boolean;
+      groupMatch: boolean;
+    }>;
+    assert.equal(savedResults.length, 1);
+    assert.equal(savedResults[0]?.passedGates, true);
+    assert.equal(savedResults[0]?.groupMatch, false);
+  } finally {
+    rmSync(gitRepoDir, { recursive: true, force: true });
+    rmSync(outputDir, { recursive: true, force: true });
+  }
+});
+
+test('runReplayEvals batch mode runs validateEnginePlan before emitting files and fails invalid plans', async () => {
+  const gitRepoDir = mkdtempSync(join(tmpdir(), 'eval-batch-sem-repo-'));
+  const outputDir = mkdtempSync(join(tmpdir(), 'eval-batch-sem-out-'));
+
+  try {
+    mkdirSync(join(gitRepoDir, 'nodes', 'SearchApi', 'engines'), { recursive: true });
+    mkdirSync(join(gitRepoDir, 'nodes', 'SearchApi', 'shared'), { recursive: true });
+    mkdirSync(join(gitRepoDir, 'test'), { recursive: true });
+
+    writeFileSync(
+      join(gitRepoDir, 'nodes', 'SearchApi', 'engines', 'google_news.ts'),
+      `export const google_news = [{ routing: { request: { qs: { q: '={{$value}}' } } } }];`,
+    );
+    writeFileSync(
+      join(gitRepoDir, 'nodes', 'SearchApi', 'engines', 'index.ts'),
+      "export { google_news } from './google_news';\n",
+    );
+    writeFileSync(
+      join(gitRepoDir, 'nodes', 'SearchApi', 'shared', 'groups.ts'),
+      "export const ENGINE_GROUPS = [{ name: 'Google', value: 'googleSearch', engines: ['google', 'google_news'] }];\n",
+    );
+    writeFileSync(
+      join(gitRepoDir, 'nodes', 'SearchApi', 'shared', 'actions.ts'),
+      "export const ENGINE_ACTIONS = { google_news: [] };\n",
+    );
+    writeFileSync(join(gitRepoDir, 'test', 'bing-pagination.test.mjs'), '// example');
+
+    spawnSync('git', ['init'], { cwd: gitRepoDir });
+    spawnSync('git', ['config', 'user.name', 'Test'], { cwd: gitRepoDir });
+    spawnSync('git', ['config', 'user.email', 'test@example.com'], { cwd: gitRepoDir });
+    spawnSync('git', ['add', '.'], { cwd: gitRepoDir });
+    spawnSync('git', ['commit', '-m', 'init'], { cwd: gitRepoDir });
+
+    let verifyCalled = false;
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes('searchapi.io/docs/')) return new Response('', { status: 200 });
+      if (url.includes('searchapi.io/openapi/')) {
+        return new Response(
+          `openapi: 3.0.0\ninfo:\n  title: Google News\npaths:\n  /search:\n    get:\n      parameters:\n        - name: q\n          in: query\n          required: true\n          schema:\n            type: string\n`,
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/v1/messages/batches') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ id: 'msgbatch_sem_1' }), { status: 200 });
+      }
+      if (url.endsWith('/v1/messages/batches/msgbatch_sem_1')) {
+        return new Response(
+          JSON.stringify({
+            id: 'msgbatch_sem_1',
+            processing_status: 'ended',
+            results_url: 'https://api.anthropic.com/v1/messages/batches/msgbatch_sem_1/results',
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/v1/messages/batches/msgbatch_sem_1/results')) {
+        return new Response(
+          JSON.stringify({
+            custom_id: 'google_news',
+            result: {
+              type: 'succeeded',
+              message: {
+                model: 'claude-haiku-4-5-20251001',
+                content: [
+                  {
+                    type: 'tool_use',
+                    name: 'emit_engine_plan',
+                    input: {
+                      summary: 'Bad group plan',
+                      riskFlags: [],
+                      resourceDisplayName: 'Google News',
+                      catalog: {
+                        groupValue: 'wrongGroup',
+                        groupName: 'Wrong',
+                        action: 'Search Google News',
+                        description: 'News',
+                      },
+                      params: [
+                        {
+                          name: 'q',
+                          displayName: 'Query',
+                          description: 'Query.',
+                          bucket: 'top_level',
+                          collectionDisplayName: null,
+                          placeholder: null,
+                          omitWhenZero: false,
+                          optionLabels: null,
+                        },
+                      ],
+                    },
+                  },
+                ],
+                usage: { input_tokens: 100, output_tokens: 40 },
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const config = loadConfig({
+      TARGET_REPO_PATH: gitRepoDir,
+      ANTHROPIC_API_KEY: 'sk-ant-test',
+    });
+    const batchClient = new AnthropicBatchClient({
+      apiKey: config.anthropicApiKey,
+      baseUrl: config.anthropicBaseUrl,
+      maxCostUsd: config.maxCostUsd,
+      fetchImpl: fakeFetch,
+    });
+
+    await runReplayEvals({
+      config,
+      models: ['claude-haiku-4-5-20251001'],
+      fixtures: [{ engine: 'google_news', complexity: 'simple' }],
+      outputDir,
+      fetchImpl: fakeFetch,
+      batch: true,
+      batchClient,
+      verifyImpl: () => {
+        verifyCalled = true;
+        return { passed: true, gates: [], missingParams: [] };
+      },
+    });
+
+    assert.equal(verifyCalled, false);
+    const savedResults = JSON.parse(readFileSync(join(outputDir, 'eval-results.json'), 'utf8')) as Array<{
+      passedGates: boolean;
+      groupMatch: boolean;
+      attempts: number;
+    }>;
+    assert.equal(savedResults.length, 1);
+    assert.equal(savedResults[0]?.passedGates, false);
+    assert.equal(savedResults[0]?.groupMatch, false);
+    assert.equal(savedResults[0]?.attempts, 1);
   } finally {
     rmSync(gitRepoDir, { recursive: true, force: true });
     rmSync(outputDir, { recursive: true, force: true });

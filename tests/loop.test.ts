@@ -1046,3 +1046,231 @@ test('runSyncLoop gracefully handles a mock llmClient returning files directly w
     rmSync(auditLogDir, { recursive: true, force: true });
   }
 });
+
+test('runSyncLoop rejects invalid plan via semantic gates on attempt 0, repairs on escalated retry, and appends semantic gates to audit.gates', async () => {
+  const repoDir = createFakeTargetRepo();
+  const cacheDir = mkdtempSync(join(tmpdir(), 'loop-semantic-cache-'));
+  const auditLogDir = mkdtempSync(join(tmpdir(), 'loop-semantic-audit-'));
+  const capturedUserPrompts: string[] = [];
+  const modelsRequested: string[] = [];
+  let verifyCallCount = 0;
+
+  try {
+    writeFileSync(
+      join(repoDir, 'nodes', 'SearchApi', 'shared', 'groups.ts'),
+      "export const ENGINE_GROUPS = [{ name: 'Google', value: 'googleSearch', engines: ['google'] }];",
+    );
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes('openapi/google_finance.yaml')) {
+        return new Response(
+          `openapi: 3.0.0\ninfo:\n  title: Google Finance\npaths:\n  /search:\n    get:\n      parameters:\n        - name: q\n          in: query\n          required: true\n          schema:\n            type: string\n        - name: offset\n          in: query\n          required: false\n          schema:\n            type: integer\n`,
+          { status: 200 },
+        );
+      }
+      if (url.includes('searchapi.io/docs/')) {
+        return new Response('', { status: 200 });
+      }
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        model: string;
+        messages: Array<{ role: string; content: unknown }>;
+      };
+      modelsRequested.push(body.model);
+      capturedUserPrompts.push(String(body.messages.find((m) => m.role === 'user')?.content ?? ''));
+
+      const isFirstAttempt = modelsRequested.length === 1;
+      const planPayload = {
+        summary: 'Add google_finance',
+        riskFlags: [],
+        resourceDisplayName: 'Google Finance',
+        catalog: {
+          groupValue: isFirstAttempt ? 'financeWrongGroup' : 'googleSearch',
+          groupName: isFirstAttempt ? 'Finance' : 'Google',
+          action: 'Search Google Finance',
+          description: 'Get stock quotes',
+        },
+        params: [
+          {
+            name: 'q',
+            displayName: isFirstAttempt ? 'raw_q' : 'Query',
+            description: 'Ticker symbol.',
+            bucket: 'top_level',
+            collectionDisplayName: null,
+            placeholder: null,
+            omitWhenZero: false,
+            optionLabels: null,
+          },
+          {
+            name: 'offset',
+            displayName: 'Offset',
+            description: 'Result offset.',
+            bucket: 'pagination',
+            collectionDisplayName: 'Pagination',
+            placeholder: null,
+            omitWhenZero: isFirstAttempt,
+            optionLabels: null,
+          },
+        ],
+      };
+
+      return new Response(
+        JSON.stringify({
+          model: body.model,
+          choices: [{ message: { content: JSON.stringify(planPayload) } }],
+          usage: { prompt_tokens: 100, completion_tokens: 50, cost: 0.005 },
+        }),
+        { status: 200 },
+      );
+    };
+
+    const config = loadConfig({
+      LOOP_ENABLED: 'true',
+      OPENROUTER_API_KEY: 'test-key',
+      TARGET_REPO_PATH: repoDir,
+      CACHE_DIR: cacheDir,
+      AUDIT_LOG_DIR: auditLogDir,
+      MAX_RETRIES: '2',
+    });
+
+    const audit = await runSyncLoop({
+      config,
+      targetEngine: 'google_finance',
+      dryRun: true,
+      fetchImpl: fakeFetch,
+      verifyImpl: () => {
+        verifyCallCount += 1;
+        return {
+          passed: true,
+          gates: [
+            { name: 'check:enums', passed: true, output: 'ok' },
+            { name: 'lint', passed: true, output: 'ok' },
+            { name: 'build', passed: true, output: 'ok' },
+            { name: 'test', passed: true, output: 'ok' },
+            { name: 'openapi-parity', passed: true, output: 'ok' },
+          ],
+          missingParams: [],
+        };
+      },
+    });
+
+    assert.equal(audit.status, 'verified_dry_run');
+    assert.equal(audit.attempts, 2);
+    assert.equal(verifyCallCount, 1);
+    assert.deepEqual(modelsRequested, ['anthropic/claude-haiku-4.5', 'anthropic/claude-sonnet-4.5']);
+    assert.ok(capturedUserPrompts[1]?.includes('Plan Generated In Previous Attempt'));
+    assert.ok(capturedUserPrompts[1]?.includes('[catalog-group]'));
+    assert.ok(capturedUserPrompts[1]?.includes('[omit-when-zero]'));
+    assert.ok(capturedUserPrompts[1]?.includes('[ux-quality]'));
+    assert.deepEqual(
+      audit.gates.map((gate) => gate.name),
+      ['check:enums', 'lint', 'build', 'test', 'openapi-parity', 'catalog-group', 'omit-when-zero', 'ux-quality'],
+    );
+    assert.ok(audit.gates.every((gate) => gate.passed));
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(cacheDir, { recursive: true, force: true });
+    rmSync(auditLogDir, { recursive: true, force: true });
+  }
+});
+
+test('runSyncLoop aborts with aborted_gate_failure and resets target repo when semantic gates fail on all attempts', async () => {
+  const repoDir = createFakeTargetRepo();
+  const cacheDir = mkdtempSync(join(tmpdir(), 'loop-semantic-abort-cache-'));
+  const auditLogDir = mkdtempSync(join(tmpdir(), 'loop-semantic-abort-audit-'));
+  let verifyCalled = false;
+
+  try {
+    writeFileSync(
+      join(repoDir, 'nodes', 'SearchApi', 'shared', 'groups.ts'),
+      "export const ENGINE_GROUPS = [{ name: 'Google', value: 'googleSearch', engines: ['google'] }];",
+    );
+
+    const config = loadConfig({
+      LOOP_ENABLED: 'true',
+      TARGET_REPO_PATH: repoDir,
+      CACHE_DIR: cacheDir,
+      AUDIT_LOG_DIR: auditLogDir,
+      MAX_RETRIES: '2',
+    });
+
+    const audit = await runSyncLoop({
+      config,
+      targetEngine: 'google_finance',
+      dryRun: true,
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.includes('openapi/google_finance.yaml')) {
+          return new Response(
+            `openapi: 3.0.0\ninfo:\n  title: Google Finance\npaths:\n  /search:\n    get:\n      parameters:\n        - name: offset\n          in: query\n          required: false\n          schema:\n            type: integer\n`,
+            { status: 200 },
+          );
+        }
+        return new Response('', { status: 200 });
+      },
+      llmClient: {
+        totalSpentUsd: 0.002,
+        generateFiles: async () => ({
+          rawText: '{}',
+          model: 'haiku',
+          usage: { promptTokens: 10, completionTokens: 10, cachedTokens: 0, costUsd: 0.002 },
+          parsed: {
+            summary: 'Bad plan',
+            riskFlags: [],
+            files: [],
+            catalog: {
+              groupValue: 'wrongGroup',
+              groupName: 'Wrong',
+              action: 'Search',
+              description: 'Search finance.',
+            },
+            plan: {
+              summary: 'Bad plan',
+              riskFlags: [],
+              resourceDisplayName: 'Google Finance',
+              catalog: {
+                groupValue: 'wrongGroup',
+                groupName: 'Wrong',
+                action: 'Search',
+                description: 'Search finance.',
+              },
+              params: [
+                {
+                  name: 'offset',
+                  displayName: 'offset',
+                  description: 'Offset.',
+                  bucket: 'pagination',
+                  collectionDisplayName: 'Pagination',
+                  placeholder: null,
+                  omitWhenZero: true,
+                  optionLabels: null,
+                },
+              ],
+            },
+          },
+        }),
+      },
+      verifyImpl: () => {
+        verifyCalled = true;
+        return { passed: true, gates: [], missingParams: [] };
+      },
+    });
+
+    assert.equal(audit.status, 'aborted_gate_failure');
+    assert.equal(audit.attempts, 3);
+    assert.equal(verifyCalled, false);
+    assert.equal(existsSync(join(repoDir, 'nodes', 'SearchApi', 'engines', 'google_finance.ts')), false);
+    assert.deepEqual(
+      audit.gates.map((gate) => ({ name: gate.name, passed: gate.passed })),
+      [
+        { name: 'catalog-group', passed: false },
+        { name: 'omit-when-zero', passed: false },
+        { name: 'ux-quality', passed: true },
+      ],
+    );
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(cacheDir, { recursive: true, force: true });
+    rmSync(auditLogDir, { recursive: true, force: true });
+  }
+});

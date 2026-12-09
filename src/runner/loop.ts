@@ -29,6 +29,7 @@ import {
   patchExistingEngineFile,
   type AstPatchEligibility,
 } from '../generator/patch-engine.js';
+import { validateEnginePlan } from '../generator/validate-plan.js';
 import type { EngineSpec } from '../openapi/parse.js';
 import { applyGeneratedFiles, getAllowedFilePaths, patchCatalogFiles } from './apply.js';
 import {
@@ -356,8 +357,45 @@ export async function runSyncLoop(options: {
         restoreSnapshot(options.config.targetRepoPath, initialSnapshot);
       }
 
+      let semanticGates: GateResult[] = [];
       let filesToApply: Array<{ path: string; content: string }>;
       if (response.parsed.plan) {
+        const groupsPath = join(options.config.targetRepoPath, GROUPS_CATALOG_PATH);
+        const groupsTsContent = existsSync(groupsPath) ? readFileSync(groupsPath, UTF8_ENCODING) : '';
+        const isNewEngine = !existingEngineInfo;
+        const missingSet = new Set(missingParams);
+        const targetParams = existingEngineInfo
+          ? targetSpec.params.filter((param) => missingSet.has(param.name))
+          : targetSpec.params;
+        const planValidation = validateEnginePlan({
+          spec: targetSpec,
+          plan: response.parsed.plan,
+          groupsTsContent,
+          isNewEngine,
+          targetParams,
+        });
+        semanticGates = planValidation.gates;
+
+        if (!planValidation.passed) {
+          lastGates = planValidation.gates;
+          const gateFailuresText = formatGateFailures(planValidation.gates);
+          if (attemptMode === MODE_PLAN) {
+            currentPlanUserPrompt = buildPlanRepairPrompt(
+              planPrompts!.userPrompt,
+              response.parsed.plan,
+              gateFailuresText,
+            );
+          } else {
+            const v2Prompts = getV2Prompts();
+            currentPatchUserPrompt = buildRepairPrompt(
+              v2Prompts.userPrompt,
+              [],
+              gateFailuresText,
+            );
+          }
+          continue;
+        }
+
         if (!existingEngineInfo) {
           const emittedEngine = emitEngineFile(targetSpec, response.parsed.plan, {
             targetRepoPath: options.config.targetRepoPath,
@@ -424,7 +462,7 @@ export async function runSyncLoop(options: {
         openApiDir,
         spec: targetSpec,
       });
-      lastGates = verification.gates;
+      lastGates = [...verification.gates, ...semanticGates];
 
       if (verification.passed) {
         let prUrl: string | undefined;

@@ -250,7 +250,7 @@ test('runReplayEvals with batch: true submits all fixtures in a single batch and
     );
     writeFileSync(
       join(gitRepoDir, 'nodes', 'SearchApi', 'shared', 'groups.ts'),
-      `export const ENGINE_GROUPS = [{ name: 'All', engines: ${JSON.stringify(engines)} }];\n`,
+      `export const ENGINE_GROUPS = [{ name: 'All', value: 'all', engines: ${JSON.stringify(engines)} }];\n`,
     );
     writeFileSync(
       join(gitRepoDir, 'nodes', 'SearchApi', 'shared', 'actions.ts'),
