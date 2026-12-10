@@ -513,3 +513,74 @@ test('ux-quality gate rejects raw snake_case, empty labels, placeholders, missin
   });
   assert.equal(sameFamilySingleBucket.passed, true);
 });
+
+test('ux-quality gate enforces canonical buckets for optional localization, geo, and pagination params', () => {
+  const catalog = {
+    groupValue: 'googleSearch',
+    groupName: 'Google',
+    action: 'Search Google Patents',
+    description: 'Search patents on Google',
+  };
+
+  const misplaced = validateEnginePlan({
+    spec: makeSpec('google_patents', [
+      makeParam({ name: 'q', required: true }),
+      makeParam({ name: 'language', required: false }),
+      makeParam({ name: 'gl', required: false }),
+      makeParam({ name: 'page', required: false }),
+    ]),
+    plan: makeValidPlan({
+      catalog,
+      params: [
+        {
+          name: 'q',
+          displayName: 'Search Query',
+          description: 'Query.',
+          bucket: 'top_level',
+          collectionDisplayName: null,
+          placeholder: null,
+          omitWhenZero: false,
+          optionLabels: null,
+        },
+        {
+          name: 'language',
+          displayName: 'Language',
+          description: 'Language.',
+          bucket: 'filters',
+          collectionDisplayName: 'Filters',
+          placeholder: null,
+          omitWhenZero: false,
+          optionLabels: null,
+        },
+        {
+          name: 'gl',
+          displayName: 'Country',
+          description: 'Country.',
+          bucket: 'geographic_location',
+          collectionDisplayName: 'Geographic Location',
+          placeholder: null,
+          omitWhenZero: false,
+          optionLabels: null,
+        },
+        {
+          name: 'page',
+          displayName: 'Page',
+          description: 'Page.',
+          bucket: 'filters',
+          collectionDisplayName: 'Filters',
+          placeholder: null,
+          omitWhenZero: false,
+          optionLabels: null,
+        },
+      ],
+    }),
+    groupsTsContent: SAMPLE_GROUPS_TS,
+    isNewEngine: true,
+  });
+
+  assert.equal(misplaced.passed, false);
+  const uxGate = misplaced.gates.find((gate) => gate.name === 'ux-quality');
+  assert.match(uxGate?.output ?? '', /language.*localization/);
+  assert.match(uxGate?.output ?? '', /gl.*localization/);
+  assert.match(uxGate?.output ?? '', /page.*pagination/);
+});

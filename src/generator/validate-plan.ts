@@ -373,12 +373,57 @@ function inferSemanticFamily(paramName: string): string {
   return DEFAULT_FILTER_BUCKET;
 }
 
+const CANONICAL_LOCALIZATION_PARAMS = new Set([
+  'gl',
+  'hl',
+  'cr',
+  'lr',
+  'currency',
+  'locale',
+  'language',
+  'country',
+  'country_code',
+]);
+const CANONICAL_GEO_PARAMS = new Set([
+  'location',
+  'uule',
+  'lat',
+  'lon',
+  'latitude',
+  'longitude',
+]);
+const CANONICAL_PAGINATION_PARAMS = new Set([
+  'page',
+  'num',
+  'page_token',
+  'next_page_token',
+  'conversation_token',
+]);
+
+function resolveCanonicalBucket(engine: string, paramName: string): string | null {
+  if (paramName === 'language' && engine.startsWith('github_')) {
+    return null;
+  }
+  if (CANONICAL_LOCALIZATION_PARAMS.has(paramName)) {
+    return 'localization';
+  }
+  if (CANONICAL_GEO_PARAMS.has(paramName)) {
+    return 'geographic_location';
+  }
+  if (CANONICAL_PAGINATION_PARAMS.has(paramName)) {
+    return 'pagination';
+  }
+  return null;
+}
+
 function evaluateUxQualityGate(options: {
   spec: EngineSpec;
   plan: EnginePlan;
   targetParams?: SanitizedParam[];
 }): GateResult {
   const violations: string[] = [];
+  const referenceParams = options.targetParams ?? options.spec.params;
+  const specParamByName = new Map(referenceParams.map((param) => [param.name, param]));
 
   for (const planParam of options.plan.params) {
     checkLabelQuality(
@@ -405,9 +450,18 @@ function evaluateUxQualityGate(options: {
         );
       }
     }
+
+    const specParam = specParamByName.get(planParam.name);
+    if (!specParam?.required) {
+      const canonicalBucket = resolveCanonicalBucket(options.spec.engine, planParam.name);
+      if (canonicalBucket && planParam.bucket !== canonicalBucket) {
+        violations.push(
+          `Optional standard parameter "${planParam.name}" must be placed in canonical bucket "${canonicalBucket}" (got "${planParam.bucket}").`,
+        );
+      }
+    }
   }
 
-  const referenceParams = options.targetParams ?? options.spec.params;
   const optionalReferenceParams = referenceParams.filter((param) => !param.required);
   if (optionalReferenceParams.length >= MIN_OPTIONAL_PARAMS_FOR_MULTI_BUCKET) {
     const distinctFamilies = new Set(
