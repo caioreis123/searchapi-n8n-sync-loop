@@ -26,17 +26,22 @@ ENGINES=(
   apple_app_store
 )
 
+FAILED_ENGINES=()
+
 for engine in "${ENGINES[@]}"; do
   echo "=== Syncing engine: ${engine} ==="
   git -C "$TARGET_REPO_PATH" checkout main
   git -C "$TARGET_REPO_PATH" pull --ff-only origin main
 
+  OFFLINE_FLAG=()
   if [ -f "${REPO_ROOT}/.cache/openapi/${engine}.yaml" ]; then
-    LOOP_ENABLED=true FORK_REPO="$FORK_REPO" TARGET_REPO_PATH="$TARGET_REPO_PATH" \
-      npm run run -- --engine "$engine" --offline
-  else
-    LOOP_ENABLED=true FORK_REPO="$FORK_REPO" TARGET_REPO_PATH="$TARGET_REPO_PATH" \
-      npm run run -- --engine "$engine"
+    OFFLINE_FLAG+=(--offline)
+  fi
+
+  if ! LOOP_ENABLED=true FORK_REPO="$FORK_REPO" TARGET_REPO_PATH="$TARGET_REPO_PATH" \
+    npm run run -- --engine "$engine" "${OFFLINE_FLAG[@]}"; then
+    echo "Warning: sync failed for engine ${engine}; continuing." >&2
+    FAILED_ENGINES+=("$engine")
   fi
 done
 
@@ -51,3 +56,8 @@ fi
 
 echo "=== Open PRs on ${FORK_REPO} ==="
 gh pr list --repo "$FORK_REPO" --state open
+
+if [ ${#FAILED_ENGINES[@]} -gt 0 ]; then
+  echo "Failed engines (${#FAILED_ENGINES[@]}): ${FAILED_ENGINES[*]}" >&2
+  exit 1
+fi
