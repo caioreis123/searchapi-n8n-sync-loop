@@ -654,7 +654,8 @@ export async function runSyncLoop(options: {
 
   try {
     for (let attempt = 0; attempt < totalAttempts; attempt += 1) {
-      const model = attempt === 0 ? options.config.primaryModel : options.config.escalationModel;
+      const shouldUsePrimary = attempt === 0 || (attempt === 1 && options.config.maxRetries >= 2);
+      const model = shouldUsePrimary ? options.config.primaryModel : options.config.escalationModel;
       const isFinalRetryFallback = canUseV3 && attempt > 0 && attempt === options.config.maxRetries;
       const attemptMode: LlmGenerationMode = canUseV3 && !isFinalRetryFallback ? MODE_PLAN : MODE_PATCH;
       const attemptPrompts = attemptMode === MODE_PLAN ? planPrompts! : getV2Prompts();

@@ -10,7 +10,7 @@ import {
   type CostAlert,
 } from '../src/runner/cost-guard.js';
 
-const SAMPLE_MULTIPLIER = 10;
+const SAMPLE_MULTIPLIER = 100;
 const FALLBACK_BASELINE_USD = 0.015;
 const HISTORY_LIMIT = 20;
 const TOTAL_GENERATED_RUNS = 25;
@@ -87,10 +87,10 @@ test('computeBaselineCostUsd returns odd-count median and falls back when histor
   }
 });
 
-test('resolveEffectiveCostCap picks 10x spike cap when lower than MAX_COST_USD and falls back otherwise', () => {
+test('resolveEffectiveCostCap picks 100x spike cap when lower than MAX_COST_USD and falls back otherwise', () => {
   const spikeResult = resolveEffectiveCostCap({
     maxCostUsd: 0.5,
-    baselineCostUsd: 0.012,
+    baselineCostUsd: 0.0012,
     costSpikeMultiplier: SAMPLE_MULTIPLIER,
   });
   assert.equal(spikeResult.reason, 'cost_spike_10x');
@@ -98,7 +98,7 @@ test('resolveEffectiveCostCap picks 10x spike cap when lower than MAX_COST_USD a
 
   const maxCapResult = resolveEffectiveCostCap({
     maxCostUsd: 0.5,
-    baselineCostUsd: 0.08,
+    baselineCostUsd: 0.008,
     costSpikeMultiplier: SAMPLE_MULTIPLIER,
   });
   assert.deepEqual(maxCapResult, {
@@ -108,7 +108,7 @@ test('resolveEffectiveCostCap picks 10x spike cap when lower than MAX_COST_USD a
 
   const equalCapResult = resolveEffectiveCostCap({
     maxCostUsd: 0.5,
-    baselineCostUsd: 0.05,
+    baselineCostUsd: 0.005,
     costSpikeMultiplier: SAMPLE_MULTIPLIER,
   });
   assert.deepEqual(equalCapResult, {
@@ -135,8 +135,8 @@ test('emitCostAlert emits GitHub Actions error annotation, sends Slack/Discord w
     spentUsd: 0.15,
     effectiveCapUsd: 0.12,
     maxCostUsd: 0.5,
-    baselineCostUsd: 0.012,
-    multiplier: 10,
+    baselineCostUsd: 0.0012,
+    multiplier: 100,
     modelsUsed: ['anthropic/claude-haiku-4.5'],
     timestamp: '2026-02-01T00:00:00.000Z',
   };

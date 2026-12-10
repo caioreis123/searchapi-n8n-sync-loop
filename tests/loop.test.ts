@@ -97,7 +97,7 @@ test('runSyncLoop aborts immediately when LOOP_ENABLED is false', async () => {
   await assert.rejects(() => runSyncLoop({ config }), /LOOP_ENABLED/);
 });
 
-test('runSyncLoop escalates model on gate failure, repairs in v3, falls back to v2 on final retry, and aborts without PR', async () => {
+test('runSyncLoop repairs on primaryModel in v3, escalates to v2 on final retry, and aborts without PR', async () => {
   const repoDir = createFakeTargetRepo();
   const cacheDir = mkdtempSync(join(tmpdir(), 'loop-cache-'));
   const auditLogDir = mkdtempSync(join(tmpdir(), 'loop-audit-'));
@@ -167,7 +167,7 @@ test('runSyncLoop escalates model on gate failure, repairs in v3, falls back to 
     assert.equal(audit.attempts, 3);
     assert.deepEqual(modelsRequested, [
       'openai/gpt-6-luna',
-      'anthropic/claude-sonnet-4.5',
+      'openai/gpt-6-luna',
       'anthropic/claude-sonnet-4.5',
     ]);
     assert.deepEqual(schemasRequested, ['engine_plan', 'engine_plan', 'engine_sync_patch']);
@@ -270,7 +270,7 @@ test('runSyncLoop repairs on retry with buildPlanRepairPrompt and opens Draft PR
 
       assert.equal(prAudit.status, 'pr_opened');
       assert.equal(prAudit.attempts, 2);
-      assert.deepEqual(prAudit.modelsUsed, ['openai/gpt-6-luna', 'anthropic/claude-sonnet-4.5']);
+      assert.deepEqual(prAudit.modelsUsed, ['openai/gpt-6-luna', 'openai/gpt-6-luna']);
       assert.equal(prAudit.prUrl, 'https://github.com/example/n8n-nodes-searchapi/pull/42');
       assert.ok(capturedUserPrompts[1]?.includes('Plan Generated In Previous Attempt'));
       assert.ok(capturedUserPrompts[1]?.includes('lint failed'));
@@ -1071,7 +1071,7 @@ test('runSyncLoop gracefully handles a mock llmClient returning files directly w
   }
 });
 
-test('runSyncLoop rejects invalid plan via semantic gates on attempt 0, repairs on escalated retry, and appends semantic gates to audit.gates', async () => {
+test('runSyncLoop rejects invalid plan via semantic gates on attempt 0, repairs on primary retry when maxRetries >= 2, and appends semantic gates to audit.gates', async () => {
   const repoDir = createFakeTargetRepo();
   const cacheDir = mkdtempSync(join(tmpdir(), 'loop-semantic-cache-'));
   const auditLogDir = mkdtempSync(join(tmpdir(), 'loop-semantic-audit-'));
@@ -1182,7 +1182,7 @@ test('runSyncLoop rejects invalid plan via semantic gates on attempt 0, repairs 
     assert.equal(audit.status, 'verified_dry_run');
     assert.equal(audit.attempts, 2);
     assert.equal(verifyCallCount, 1);
-    assert.deepEqual(modelsRequested, ['openai/gpt-6-luna', 'anthropic/claude-sonnet-4.5']);
+    assert.deepEqual(modelsRequested, ['openai/gpt-6-luna', 'openai/gpt-6-luna']);
     assert.ok(capturedUserPrompts[1]?.includes('Plan Generated In Previous Attempt'));
     assert.ok(capturedUserPrompts[1]?.includes('[catalog-group]'));
     assert.ok(capturedUserPrompts[1]?.includes('[omit-when-zero]'));

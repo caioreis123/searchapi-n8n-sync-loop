@@ -198,6 +198,8 @@ test('formatSingleQuoted, autoLabelEnumValue, and normalizeBucketName handle esc
   assert.equal(autoLabelEnumValue(''), 'Any');
   assert.equal(autoLabelEnumValue('*'), '[All]');
   assert.equal(autoLabelEnumValue('yandex.com.tr'), 'yandex.com.tr');
+  assert.equal(autoLabelEnumValue('tripadvisor.co.id'), 'tripadvisor.co.ID');
+  assert.equal(autoLabelEnumValue('id.search.yahoo.com'), 'ID.search.yahoo.com');
   assert.equal(autoLabelEnumValue('last_3_days'), 'Last 3 Days');
   assert.equal(autoLabelEnumValue('user_id'), 'User ID');
   assert.equal(autoLabelEnumValue('f*'), 'F');

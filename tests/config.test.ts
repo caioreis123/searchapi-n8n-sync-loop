@@ -11,7 +11,7 @@ test('loadConfig defaults loopEnabled to false and sets safe defaults', () => {
   assert.equal(config.primaryModel, 'openai/gpt-6-luna');
   assert.equal(config.escalationModel, 'anthropic/claude-sonnet-4.5');
   assert.equal(config.maxCostUsd, 0.5);
-  assert.equal(config.costSpikeMultiplier, 10);
+  assert.equal(config.costSpikeMultiplier, 100);
   assert.equal(config.baselineCostUsd, undefined);
   assert.equal(config.costAlertWebhookUrl, '');
   assert.equal(config.maxRetries, 2);

@@ -322,11 +322,11 @@ export function autoLabelEnumValue(rawValue: string): string {
     return '[All]';
   }
   if (DOMAIN_VALUE_PATTERN.test(trimmed)) {
-    return trimmed;
+    return fixMiscasedIds(trimmed);
   }
   const spaced = trimmed.replace(/[_-]+/g, ' ');
   const sanitized = sanitizeOptionName(spaced);
-  return sanitized || trimmed;
+  return sanitized || fixMiscasedIds(trimmed);
 }
 
 export function normalizeBucketName(rawBucket: string): string {

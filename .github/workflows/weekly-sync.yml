@@ -45,7 +45,7 @@ jobs:
           GH_TOKEN: ${{ secrets.FORK_PR_TOKEN }}
           TARGET_REPO_PATH: ${{ github.workspace }}/target-repo
           MAX_COST_USD: '0.50'
-          COST_SPIKE_MULTIPLIER: '10'
+          COST_SPIKE_MULTIPLIER: '100'
           COST_ALERT_WEBHOOK_URL: ${{ secrets.COST_ALERT_WEBHOOK_URL }}
           INPUT_ENGINE: ${{ inputs.engine }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
