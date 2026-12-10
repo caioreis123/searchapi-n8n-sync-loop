@@ -35,6 +35,7 @@ import {
 import { validateEnginePlan } from '../generator/validate-plan.js';
 import type { EngineSpec } from '../openapi/parse.js';
 import { applyGeneratedFiles, getAllowedFilePaths, patchCatalogFiles } from './apply.js';
+import { inspectCodeSafety } from './ast-safety.js';
 import {
   computeBaselineCostUsd,
   emitCostAlert,
@@ -50,7 +51,7 @@ import {
   type TraceSpanStatus,
 } from './trace.js';
 import { runVerificationGates, type GateResult } from './verify.js';
-import { openDraftPr } from '../handoff/pr.js';
+import { listOpenLoopEngines, openDraftPr } from '../handoff/pr.js';
 
 const RUN_ID_PREFIX = 'run-';
 const ENGINE_FAMILY_SEPARATOR = '_';
@@ -70,6 +71,9 @@ const MODE_PLAN: LlmGenerationMode = 'plan';
 const MODE_PATCH: LlmGenerationMode = 'patch';
 const BUDGET_CAP_ERROR_PREFIX = 'Budget cap exceeded';
 const COST_LEDGER_FILENAME = 'cost-ledger.jsonl';
+const OPENAPI_SUBDIR = 'openapi';
+const GATE_AST_SAFETY = 'ast-safety';
+const STATUS_SKIPPED_DUPLICATE_PR = 'skipped_duplicate_pr';
 const GIT_COMMAND = 'git';
 const UNKNOWN_REPO_SHA = 'unknown';
 const SHA256_ALGORITHM = 'sha256';
@@ -95,7 +99,13 @@ export interface LoopRunAudit {
   runId: string;
   timestamp: string;
   targetEngine: string | null;
-  status: 'no_drift' | 'pr_opened' | 'verified_dry_run' | 'aborted_gate_failure' | 'aborted_budget_exceeded';
+  status:
+    | 'no_drift'
+    | 'pr_opened'
+    | 'verified_dry_run'
+    | 'skipped_duplicate_pr'
+    | 'aborted_gate_failure'
+    | 'aborted_budget_exceeded';
   attempts: number;
   modelsUsed: string[];
   totalTokens: number;
@@ -274,11 +284,21 @@ function computeSpecSha256(
   openApiDir: string,
   targetSpec: EngineSpec | undefined,
   fallbackSpecs: EngineSpec[],
+  engineName?: string,
 ): string {
-  if (targetSpec) {
-    const yamlPath = join(openApiDir, `${targetSpec.engine}${YAML_EXTENSION}`);
-    const content = existsSync(yamlPath) ? readFileSync(yamlPath, UTF8_ENCODING) : JSON.stringify(targetSpec);
-    return createHash(SHA256_ALGORITHM).update(content, UTF8_ENCODING).digest(HEX_ENCODING);
+  const resolvedEngine = targetSpec?.engine ?? engineName;
+  if (resolvedEngine) {
+    const yamlPath = join(openApiDir, `${resolvedEngine}${YAML_EXTENSION}`);
+    if (existsSync(yamlPath)) {
+      return createHash(SHA256_ALGORITHM)
+        .update(readFileSync(yamlPath, UTF8_ENCODING), UTF8_ENCODING)
+        .digest(HEX_ENCODING);
+    }
+    if (targetSpec) {
+      return createHash(SHA256_ALGORITHM)
+        .update(JSON.stringify(targetSpec), UTF8_ENCODING)
+        .digest(HEX_ENCODING);
+    }
   }
   return createHash(SHA256_ALGORITHM).update(JSON.stringify(fallbackSpecs), UTF8_ENCODING).digest(HEX_ENCODING);
 }
@@ -412,6 +432,36 @@ function createTraceCollector(runId: string, runStartedMs: number) {
   return { recordStageSpan, recordAttemptSpan, buildSpans };
 }
 
+function applyRepairPromptUpdate(options: {
+  attemptMode: LlmGenerationMode;
+  plan?: Parameters<typeof buildPlanRepairPrompt>[1];
+  filesToApply: Array<{ path: string; content: string }>;
+  gateFailuresText: string;
+  planUserPrompt?: string;
+  getV2Prompts: () => GenerationPrompts;
+  setPlanUserPrompt: (prompt: string) => void;
+  setPatchUserPrompt: (prompt: string) => void;
+}): void {
+  if (options.attemptMode === MODE_PLAN) {
+    if (options.plan && options.planUserPrompt !== undefined) {
+      options.setPlanUserPrompt(
+        buildPlanRepairPrompt(options.planUserPrompt, options.plan, options.gateFailuresText),
+      );
+      return;
+    }
+    if (options.planUserPrompt !== undefined) {
+      options.setPlanUserPrompt(
+        buildRepairPrompt(options.planUserPrompt, options.filesToApply, options.gateFailuresText),
+      );
+      return;
+    }
+  }
+  const v2Prompts = options.getV2Prompts();
+  options.setPatchUserPrompt(
+    buildRepairPrompt(v2Prompts.userPrompt, options.filesToApply, options.gateFailuresText),
+  );
+}
+
 export async function runSyncLoop(options: {
   config: LoopConfig;
   targetEngine?: string;
@@ -422,6 +472,7 @@ export async function runSyncLoop(options: {
   openRouterClient?: OpenRouterClient;
   verifyImpl?: typeof runVerificationGates;
   openPrImpl?: typeof openDraftPr;
+  listOpenLoopEnginesImpl?: (forkRepo: string, cwd: string) => Set<string>;
   logError?: (line: string) => void;
 }): Promise<LoopRunAudit> {
   assertLoopEnabled(options.config);
@@ -433,6 +484,50 @@ export async function runSyncLoop(options: {
   const targetRepoSha = resolveTargetRepoSha(options.config.targetRepoPath);
 
   const detectStartedMs = Date.now();
+  const listOpenLoopEnginesFn = options.listOpenLoopEnginesImpl ?? listOpenLoopEngines;
+  const openLoopEngines =
+    !options.dryRun && options.config.forkRepo
+      ? listOpenLoopEnginesFn(options.config.forkRepo, options.config.targetRepoPath)
+      : new Set<string>();
+
+  if (options.targetEngine && openLoopEngines.has(options.targetEngine)) {
+    traceCollector.recordStageSpan(STAGE_DETECT, detectStartedMs, Date.now(), 'ok', {
+      selectedEngine: options.targetEngine,
+      openPrCount: openLoopEngines.size,
+      duplicatePr: true,
+    });
+    const skippedAudit: LoopRunAudit = {
+      runId,
+      timestamp,
+      targetEngine: options.targetEngine,
+      status: STATUS_SKIPPED_DUPLICATE_PR,
+      attempts: 0,
+      modelsUsed: [],
+      totalTokens: 0,
+      totalCostUsd: 0,
+      gates: [],
+      pins: {
+        targetRepoSha,
+        specSha256: computeSpecSha256(
+          join(options.config.cacheDir, OPENAPI_SUBDIR),
+          undefined,
+          [],
+          options.targetEngine,
+        ),
+        promptVersion: PROMPT_VERSION,
+        modelId: options.config.primaryModel,
+        temperature: DETERMINISTIC_TEMPERATURE,
+      },
+      trace: traceCollector.buildSpans('ok', {
+        engine: options.targetEngine,
+        status: STATUS_SKIPPED_DUPLICATE_PR,
+      }),
+      failureCategories: [],
+    };
+    recordRunAudit(options.config, skippedAudit);
+    return skippedAudit;
+  }
+
   const { specs, openApiDir } = await fetchOpenApiSpecs({
     cacheDir: options.config.cacheDir,
     engines: options.targetEngine ? [options.targetEngine] : undefined,
@@ -443,13 +538,16 @@ export async function runSyncLoop(options: {
   const repoEngines = inspectTargetRepo(options.config.targetRepoPath);
   const drift = detectDrift(specs, repoEngines);
 
+  const pendingMissingEngines = drift.missingEngines.filter((engine) => !openLoopEngines.has(engine));
+  const pendingParameterDrift = drift.parameterDrift.filter((entry) => !openLoopEngines.has(entry.engine));
   const selectedEngineName =
-    options.targetEngine ?? drift.missingEngines[0] ?? drift.parameterDrift[0]?.engine ?? null;
+    options.targetEngine ?? pendingMissingEngines[0] ?? pendingParameterDrift[0]?.engine ?? null;
   traceCollector.recordStageSpan(STAGE_DETECT, detectStartedMs, Date.now(), 'ok', {
     selectedEngine: selectedEngineName,
     specCount: specs.length,
-    missingCount: drift.missingEngines.length,
-    driftCount: drift.parameterDrift.length,
+    missingCount: pendingMissingEngines.length,
+    driftCount: pendingParameterDrift.length,
+    openPrCount: openLoopEngines.size,
   });
 
   if (!selectedEngineName) {
@@ -634,21 +732,20 @@ export async function runSyncLoop(options: {
 
         if (!planValidation.passed) {
           lastGates = planValidation.gates;
-          const gateFailuresText = formatGateFailures(planValidation.gates);
-          if (attemptMode === MODE_PLAN) {
-            currentPlanUserPrompt = buildPlanRepairPrompt(
-              planPrompts!.userPrompt,
-              response.parsed.plan,
-              gateFailuresText,
-            );
-          } else {
-            const v2Prompts = getV2Prompts();
-            currentPatchUserPrompt = buildRepairPrompt(
-              v2Prompts.userPrompt,
-              [],
-              gateFailuresText,
-            );
-          }
+          applyRepairPromptUpdate({
+            attemptMode,
+            plan: response.parsed.plan,
+            filesToApply: [],
+            gateFailuresText: formatGateFailures(planValidation.gates),
+            planUserPrompt: planPrompts?.userPrompt,
+            getV2Prompts,
+            setPlanUserPrompt: (nextPrompt) => {
+              currentPlanUserPrompt = nextPrompt;
+            },
+            setPatchUserPrompt: (nextPrompt) => {
+              currentPatchUserPrompt = nextPrompt;
+            },
+          });
           continue;
         }
 
@@ -701,6 +798,37 @@ export async function runSyncLoop(options: {
         }
       } else {
         filesToApply = resolveGeneratedFiles(response.parsed, selectedEngineName);
+      }
+
+      const safetyResult = inspectCodeSafety(filesToApply);
+      if (!safetyResult.passed) {
+        const astSafetyGate: GateResult = {
+          name: GATE_AST_SAFETY,
+          passed: false,
+          output: safetyResult.violations
+            .map((violation) => `${violation.path}: ${violation.reason}`)
+            .join('\n'),
+        };
+        lastGates = [astSafetyGate, ...semanticGates];
+        traceCollector.recordAttemptSpan(STAGE_EMIT, attempt, emitStartedMs, Date.now(), 'error', {
+          astSafetyPassed: false,
+          violationsCount: safetyResult.violations.length,
+        });
+        applyRepairPromptUpdate({
+          attemptMode,
+          plan: response.parsed.plan,
+          filesToApply,
+          gateFailuresText: formatGateFailures([astSafetyGate]),
+          planUserPrompt: planPrompts?.userPrompt,
+          getV2Prompts,
+          setPlanUserPrompt: (nextPrompt) => {
+            currentPlanUserPrompt = nextPrompt;
+          },
+          setPatchUserPrompt: (nextPrompt) => {
+            currentPatchUserPrompt = nextPrompt;
+          },
+        });
+        continue;
       }
 
       const writtenThisAttempt = applyGeneratedFiles(
@@ -773,29 +901,20 @@ export async function runSyncLoop(options: {
         return successAudit;
       }
 
-      const gateFailuresText = formatGateFailures(verification.gates);
-      if (attemptMode === MODE_PLAN) {
-        if (response.parsed.plan) {
-          currentPlanUserPrompt = buildPlanRepairPrompt(
-            planPrompts!.userPrompt,
-            response.parsed.plan,
-            gateFailuresText,
-          );
-        } else {
-          currentPlanUserPrompt = buildRepairPrompt(
-            planPrompts!.userPrompt,
-            filesToApply,
-            gateFailuresText,
-          );
-        }
-      } else {
-        const v2Prompts = getV2Prompts();
-        currentPatchUserPrompt = buildRepairPrompt(
-          v2Prompts.userPrompt,
-          filesToApply,
-          gateFailuresText,
-        );
-      }
+      applyRepairPromptUpdate({
+        attemptMode,
+        plan: response.parsed.plan,
+        filesToApply,
+        gateFailuresText: formatGateFailures(verification.gates),
+        planUserPrompt: planPrompts?.userPrompt,
+        getV2Prompts,
+        setPlanUserPrompt: (nextPrompt) => {
+          currentPlanUserPrompt = nextPrompt;
+        },
+        setPatchUserPrompt: (nextPrompt) => {
+          currentPatchUserPrompt = nextPrompt;
+        },
+      });
     }
 
     restoreSnapshot(options.config.targetRepoPath, initialSnapshot);

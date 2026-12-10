@@ -20,6 +20,7 @@ test('classifyGateFailure maps every gate and failure output to FailureCategory'
   assert.equal(classifyGateFailure('build'), 'tsc_build');
   assert.equal(classifyGateFailure('test'), 'unit_test');
   assert.equal(classifyGateFailure('openapi-parity'), 'openapi_parity');
+  assert.equal(classifyGateFailure('ast-safety'), 'ast_safety');
   assert.equal(classifyGateFailure('budget'), 'budget_cap');
   assert.equal(classifyGateFailure('schema'), 'schema_parse');
   assert.equal(classifyGateFailure('json-parse'), 'schema_parse');

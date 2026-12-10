@@ -46,6 +46,8 @@ Most of the work—discovering engines, caching OpenAPI specs, sanitizing descri
 | **Scope Cap** | — | `1` engine / run | Processes at most one missing or drifted engine per execution. |
 | **Retry Cap** | `MAX_RETRIES` | `2` | Maximum 3 total attempts (1 primary + 2 escalated repair passes). |
 | **Fork-Only PRs** | `FORK_REPO` | `""` | Refuses to open a PR if `FORK_REPO` is unset; never targets upstream directly. |
+| **PR Deduplication** | `FORK_REPO` | Enabled when `!dryRun && FORK_REPO` | Queries `gh pr list --repo <FORK_REPO> --state open --json headRefName` before calling any LLM (`loop/sync-<engine>-<timestamp>`). Returns `skipped_duplicate_pr` at `$0` cost for `--engine` or skips open-PR engines in auto mode; fails loudly if `gh` errors. |
+| **AST Safety Gate** | — | Always on | Parses generated/patched `.ts`/`.js`/`.mjs`/`.cjs` files via the TypeScript AST (`src/runner/ast-safety.ts`) before writing files or running `npm test`, blocking forbidden imports/dynamic `import()`/`require()` (`child_process`, `fs`, `net`, `http`, `https`, `dgram`, `vm`, `worker_threads`, `os`, `cluster`, `dns`, `tls`), non-literal `require()`/`import()`, `eval()`, `Function()`, `new Function()`, `fetch()`, `process.env`, `process.exit`, and `globalThis.process`. |
 
 ## Subscription vs. API (`LLM_PROVIDER`)
 
@@ -142,7 +144,7 @@ Each fixture is stripped from a detached git worktree, regenerated in `--dry-run
 - **Reproducibility Pins (`LoopRunAudit.pins`):** Every run records `targetRepoSha` (`git rev-parse HEAD` or `'unknown'`), `specSha256` (SHA-256 of the cached OpenAPI YAML or parsed spec), `promptVersion` (`PROMPT_VERSION`), `modelId`, and `temperature` (`0`).
 - **Offline Replay (`--offline`):** Forces `fetchOpenApiSpecs` across `detect`, `run`, and `eval` to read strictly from `.cache/openapi/<engine>.yaml` with zero network requests, failing fast with a clear error on cache miss.
 - **3-Level Structured Tracing (`src/runner/trace.ts`, `npm run trace`):** Each run records `trace: TraceSpan[]` across `run` -> `stage` (`detect`, `plan`, `validate_plan`, `emit`, `verify`, `handoff`) -> `attempt` (`attempt-0`, `attempt-1`, ...). Inspect any audit log as an ASCII tree with `npm run trace -- audit-logs/<runId>.json`.
-- **Failure Taxonomy (`FailureCategory`):** Gate and budget failures are classified into `schema_parse`, `catalog_group`, `omit_when_zero`, `ux_quality`, `enum_strict`, `eslint`, `tsc_build`, `unit_test`, `openapi_parity`, `budget_cap`, or `unknown`, and persisted in both `audit-logs/<runId>.json` and `metrics/cost-ledger.jsonl`.
+- **Failure Taxonomy (`FailureCategory`):** Gate and budget failures are classified into `schema_parse`, `catalog_group`, `omit_when_zero`, `ux_quality`, `enum_strict`, `eslint`, `tsc_build`, `unit_test`, `openapi_parity`, `ast_safety`, `budget_cap`, or `unknown`, and persisted in both `audit-logs/<runId>.json` and `metrics/cost-ledger.jsonl`.
 
 ### Live Benchmark Results (`SearchApi/n8n-nodes-searchapi@9c6642e`, `LLM_PROVIDER=claude-cli`)
 

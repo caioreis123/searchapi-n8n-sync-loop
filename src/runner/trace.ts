@@ -8,6 +8,7 @@ export type FailureCategory =
   | 'tsc_build'
   | 'unit_test'
   | 'openapi_parity'
+  | 'ast_safety'
   | 'budget_cap'
   | 'unknown';
 
@@ -46,6 +47,7 @@ const FAILURE_CATEGORY_SET = new Set<FailureCategory>([
   'tsc_build',
   'unit_test',
   'openapi_parity',
+  'ast_safety',
   'budget_cap',
   'unknown',
 ]);
@@ -85,6 +87,9 @@ export function classifyGateFailure(gateName: string, output = ''): FailureCateg
   }
   if (normalizedName.includes('openapi-parity') || normalizedName === 'openapi_parity') {
     return 'openapi_parity';
+  }
+  if (normalizedName.includes('ast-safety') || normalizedName === 'ast_safety') {
+    return 'ast_safety';
   }
   if (normalizedName.includes('budget')) {
     return 'budget_cap';

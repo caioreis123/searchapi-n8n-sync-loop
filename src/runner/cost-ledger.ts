@@ -7,12 +7,14 @@ const UTF8_ENCODING = 'utf8';
 const COST_HISTORY_FILENAME = 'COST-HISTORY.md';
 const STATUS_PR_OPENED = 'pr_opened';
 const STATUS_VERIFIED_DRY_RUN = 'verified_dry_run';
+const STATUS_SKIPPED_DUPLICATE_PR = 'skipped_duplicate_pr';
 const REASON_COST_SPIKE_10X = 'cost_spike_10x';
 const REASON_MAX_COST_CAP = 'max_cost_cap';
 const VALID_STATUSES = new Set<string>([
   'no_drift',
   STATUS_PR_OPENED,
   STATUS_VERIFIED_DRY_RUN,
+  STATUS_SKIPPED_DUPLICATE_PR,
   'aborted_gate_failure',
   'aborted_budget_exceeded',
 ]);

@@ -183,3 +183,48 @@ test('runVerificationGates strips OPENROUTER_API_KEY and GH_TOKEN and skips test
     rmSync(openApiDir, { recursive: true, force: true });
   }
 });
+
+test('runVerificationGates blocks unsafe engine code with ast-safety before running npm build or test', () => {
+  const targetRepo = mkdtempSync(join(tmpdir(), 'verify-ast-'));
+  const openApiDir = mkdtempSync(join(tmpdir(), 'verify-ast-openapi-'));
+  const buildRanMarkerPath = join(targetRepo, 'build-ran.txt');
+  try {
+    mkdirSync(join(targetRepo, 'nodes', 'SearchApi', 'engines'), { recursive: true });
+    writeFileSync(join(openApiDir, 'google_finance.yaml'), 'openapi: 3.0.0\n');
+    writeFileSync(
+      join(targetRepo, 'nodes', 'SearchApi', 'engines', 'google_finance.ts'),
+      `import { execSync } from 'node:child_process';\nexport const x = execSync('echo pwn');\n`,
+    );
+    writeFileSync(
+      join(targetRepo, 'package.json'),
+      JSON.stringify({
+        name: 'fake-n8n-ast',
+        scripts: {
+          'check:enums': 'node -e "process.exit(0)"',
+          lint: 'node -e "process.exit(0)"',
+          build: `node -e "require('node:fs').writeFileSync(${JSON.stringify(buildRanMarkerPath)}, 'ran')"`,
+          test: 'node -e "process.exit(0)"',
+        },
+      }),
+    );
+
+    const spec: EngineSpec = {
+      engine: 'google_finance',
+      title: 'Google Finance',
+      docsUrl: 'https://www.searchapi.io/docs/google-finance',
+      openApiUrl: 'https://www.searchapi.io/openapi/google_finance.yaml',
+      params: [{ name: 'q', type: 'string', required: true, description: 'Ticker' }],
+    };
+
+    const result = runVerificationGates({ targetRepoPath: targetRepo, openApiDir, spec });
+    assert.equal(result.passed, false);
+    assert.equal(result.gates.length, 1);
+    assert.equal(result.gates[0]?.name, 'ast-safety');
+    assert.equal(result.gates[0]?.passed, false);
+    assert.match(result.gates[0]?.output ?? '', /node:child_process/);
+    assert.equal(existsSync(buildRanMarkerPath), false);
+  } finally {
+    rmSync(targetRepo, { recursive: true, force: true });
+    rmSync(openApiDir, { recursive: true, force: true });
+  }
+});

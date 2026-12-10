@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { EngineSpec } from '../openapi/parse.js';
 import { extractQueryParamsFromEngineSource } from '../detector/inspect-repo.js';
+import { inspectCodeSafety } from './ast-safety.js';
 
 const NPM_COMMAND = 'npm';
 const GATE_TIMEOUT_MS = 120_000;
@@ -14,6 +15,9 @@ const TYPESCRIPT_EXTENSION = '.ts';
 const NODES_DIR_NAME = 'nodes';
 const SEARCH_API_DIR_NAME = 'SearchApi';
 const ENGINES_DIR_NAME = 'engines';
+const TEST_DIR_NAME = 'test';
+const TEST_EXTENSION = '.test.mjs';
+const GATE_AST_SAFETY = 'ast-safety';
 const GATE_CHECK_ENUMS = 'check:enums';
 const GATE_LINT = 'lint';
 const GATE_BUILD = 'build';
@@ -69,6 +73,40 @@ export function runVerificationGates(options: {
   openApiDir: string;
   spec: EngineSpec;
 }): VerificationResult {
+  const relativeEnginePath = `${NODES_DIR_NAME}/${SEARCH_API_DIR_NAME}/${ENGINES_DIR_NAME}/${options.spec.engine}${TYPESCRIPT_EXTENSION}`;
+  const engineFilePath = join(
+    options.targetRepoPath,
+    NODES_DIR_NAME,
+    SEARCH_API_DIR_NAME,
+    ENGINES_DIR_NAME,
+    `${options.spec.engine}${TYPESCRIPT_EXTENSION}`,
+  );
+  const relativeTestPath = `${TEST_DIR_NAME}/${options.spec.engine}${TEST_EXTENSION}`;
+  const testFilePath = join(options.targetRepoPath, TEST_DIR_NAME, `${options.spec.engine}${TEST_EXTENSION}`);
+  const filesToInspect: Array<{ path: string; content: string }> = [];
+  if (existsSync(engineFilePath)) {
+    filesToInspect.push({ path: relativeEnginePath, content: readFileSync(engineFilePath, UTF8_ENCODING) });
+  }
+  if (existsSync(testFilePath)) {
+    filesToInspect.push({ path: relativeTestPath, content: readFileSync(testFilePath, UTF8_ENCODING) });
+  }
+  const safetyResult = inspectCodeSafety(filesToInspect);
+  if (!safetyResult.passed) {
+    return {
+      passed: false,
+      gates: [
+        {
+          name: GATE_AST_SAFETY,
+          passed: false,
+          output: safetyResult.violations
+            .map((violation) => `${violation.path}: ${violation.reason}`)
+            .join('\n'),
+        },
+      ],
+      missingParams: options.spec.params.map((param) => param.name),
+    };
+  }
+
   const isolatedOpenApiDir = mkdtempSync(join(tmpdir(), `${TEMP_OPENAPI_PREFIX}${options.spec.engine}-`));
   try {
     const sourceYamlPath = join(options.openApiDir, `${options.spec.engine}${YAML_EXTENSION}`);
@@ -95,14 +133,6 @@ export function runVerificationGates(options: {
 
     const gates: GateResult[] = [checkEnumsGate, lintGate, buildGate, testGate];
 
-    const relativeEnginePath = `${NODES_DIR_NAME}/${SEARCH_API_DIR_NAME}/${ENGINES_DIR_NAME}/${options.spec.engine}${TYPESCRIPT_EXTENSION}`;
-    const engineFilePath = join(
-      options.targetRepoPath,
-      NODES_DIR_NAME,
-      SEARCH_API_DIR_NAME,
-      ENGINES_DIR_NAME,
-      `${options.spec.engine}${TYPESCRIPT_EXTENSION}`,
-    );
     if (!existsSync(engineFilePath)) {
       gates.push({
         name: GATE_OPENAPI_PARITY,

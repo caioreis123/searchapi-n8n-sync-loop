@@ -8,6 +8,10 @@ const ORIGIN_REMOTE = 'origin';
 const BOT_GIT_NAME = 'searchapi-n8n-sync-loop[bot]';
 const BOT_GIT_EMAIL = 'sync-loop@users.noreply.github.com';
 const BRANCH_PREFIX = 'loop/sync-';
+const LOOP_BRANCH_ENGINE_PATTERN = /^loop\/sync-([a-z0-9_]+)-\d+$/;
+const GH_OPEN_PR_STATE = 'open';
+const GH_JSON_HEAD_REF_NAME = 'headRefName';
+const EMPTY_JSON_ARRAY = '[]';
 const UTF8_ENCODING = 'utf8';
 const USD_PRECISION = 4;
 const DETACHED_HEAD_REF = 'HEAD';
@@ -18,6 +22,54 @@ export function extractOwnerRepoFromRemoteUrl(remoteUrl: string): string | null 
   const cleanedUrl = remoteUrl.trim().replace(TRAILING_GIT_SUFFIX_PATTERN, '');
   const match = GITHUB_OWNER_REPO_PATTERN.exec(cleanedUrl);
   return match?.[1] ?? null;
+}
+
+export function extractLoopEnginesFromBranches(branchNames: string[]): Set<string> {
+  const engines = new Set<string>();
+  for (const branchName of branchNames) {
+    const match = LOOP_BRANCH_ENGINE_PATTERN.exec(branchName.trim());
+    if (match?.[1]) {
+      engines.add(match[1]);
+    }
+  }
+  return engines;
+}
+
+export function listOpenLoopEngines(forkRepo: string, cwd: string): Set<string> {
+  const normalizedForkRepo = forkRepo.trim();
+  if (!normalizedForkRepo) {
+    return new Set();
+  }
+
+  const rawOutput = runOrThrow(
+    GH_COMMAND,
+    ['pr', 'list', '--repo', normalizedForkRepo, '--state', GH_OPEN_PR_STATE, '--json', GH_JSON_HEAD_REF_NAME],
+    cwd,
+  );
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawOutput || EMPTY_JSON_ARRAY);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`Failed to parse open PR list JSON for "${normalizedForkRepo}": ${message}`);
+  }
+
+  if (!Array.isArray(parsed)) {
+    throw new Error(`Unexpected open PR list response for "${normalizedForkRepo}": expected an array.`);
+  }
+
+  const branchNames = parsed
+    .map((entry) =>
+      entry &&
+      typeof entry === 'object' &&
+      typeof (entry as { headRefName?: unknown }).headRefName === 'string'
+        ? (entry as { headRefName: string }).headRefName
+        : null,
+    )
+    .filter((branchName): branchName is string => branchName !== null);
+
+  return extractLoopEnginesFromBranches(branchNames);
 }
 
 function runOrThrow(command: string, args: string[], cwd: string): string {

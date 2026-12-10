@@ -10,7 +10,13 @@ import { PROMPT_VERSION } from '../src/llm/prompt.js';
 import { runSyncLoop } from '../src/runner/loop.js';
 import { renderAsciiTraceTree } from '../src/runner/trace.js';
 import { OpenRouterClient } from '../src/llm/openrouter.js';
-import { extractOwnerRepoFromRemoteUrl, openDraftPr } from '../src/handoff/pr.js';
+import {
+  extractLoopEnginesFromBranches,
+  extractOwnerRepoFromRemoteUrl,
+  listOpenLoopEngines,
+  openDraftPr,
+} from '../src/handoff/pr.js';
+import { readCostLedgerEntries } from '../src/runner/cost-ledger.js';
 import type { EngineSpec } from '../src/openapi/parse.js';
 
 function createFakeTargetRepo(): string {
@@ -259,6 +265,7 @@ test('runSyncLoop repairs on retry with buildPlanRepairPrompt and opens Draft PR
           };
         },
         openPrImpl: async () => 'https://github.com/example/n8n-nodes-searchapi/pull/42',
+        listOpenLoopEnginesImpl: () => new Set(),
       });
 
       assert.equal(prAudit.status, 'pr_opened');
@@ -429,6 +436,7 @@ test('runSyncLoop aborts with cost_spike_10x alert, cleans working tree, skips P
         prOpened = true;
         return 'https://github.com/example/pull/99';
       },
+      listOpenLoopEnginesImpl: () => new Set(),
     });
 
     assert.equal(audit.status, 'aborted_budget_exceeded');
@@ -807,6 +815,7 @@ test('runSyncLoop applies compact output with deterministic catalog patching and
         prWrittenFiles = opts.writtenFiles;
         return 'https://github.com/example/n8n-nodes-searchapi/pull/77';
       },
+      listOpenLoopEnginesImpl: () => new Set(),
     });
 
     assert.equal(audit.status, 'pr_opened');
@@ -1535,5 +1544,254 @@ test('runSyncLoop records reproducibility pins, 3-level trace spans, failureCate
     rmSync(cacheDir, { recursive: true, force: true });
     rmSync(auditLogDir, { recursive: true, force: true });
     rmSync(ledgerDir, { recursive: true, force: true });
+  }
+});
+
+test('extractLoopEnginesFromBranches and listOpenLoopEngines extract loop engines and fail loudly on gh error', () => {
+  const extracted = extractLoopEnginesFromBranches([
+    'loop/sync-google_ai_mode-1796766933139',
+    'loop/sync-google_finance-1796766999000',
+    'feat/manual-branch',
+    'loop/sync-invalid-name-without-digits',
+  ]);
+  assert.deepEqual([...extracted].sort(), ['google_ai_mode', 'google_finance']);
+  assert.deepEqual([...listOpenLoopEngines('', tmpdir())], []);
+
+  const fakeBinDir = mkdtempSync(join(tmpdir(), 'fake-gh-bin-'));
+  const previousPath = process.env.PATH ?? '';
+  try {
+    const ghScriptPath = join(fakeBinDir, 'gh');
+    writeFileSync(
+      ghScriptPath,
+      '#!/usr/bin/env node\nconsole.log(JSON.stringify([{ headRefName: "loop/sync-google_news-1700000000001" }, { headRefName: "main" }]));\n',
+      { mode: 0o755 },
+    );
+    process.env.PATH = `${fakeBinDir}:${previousPath}`;
+
+    const openEngines = listOpenLoopEngines('example/n8n-nodes-searchapi', fakeBinDir);
+    assert.deepEqual([...openEngines], ['google_news']);
+
+    writeFileSync(
+      ghScriptPath,
+      '#!/usr/bin/env node\nconsole.error("gh auth error"); process.exit(1);\n',
+      { mode: 0o755 },
+    );
+    assert.throws(
+      () => listOpenLoopEngines('example/n8n-nodes-searchapi', fakeBinDir),
+      /Command failed \(gh pr list/,
+    );
+  } finally {
+    process.env.PATH = previousPath;
+    rmSync(fakeBinDir, { recursive: true, force: true });
+  }
+});
+
+test('runSyncLoop deduplicates open PRs: skips --engine with skipped_duplicate_pr at $0 and skips open-PR engines in auto mode', async () => {
+  const repoDir = createFakeTargetRepo();
+  const cacheDir = mkdtempSync(join(tmpdir(), 'loop-dedup-cache-'));
+  const auditLogDir = mkdtempSync(join(tmpdir(), 'loop-dedup-audit-'));
+  const ledgerDir = mkdtempSync(join(tmpdir(), 'loop-dedup-ledger-'));
+  const costLedgerPath = join(ledgerDir, 'cost-ledger.jsonl');
+
+  try {
+    mkdirSync(join(cacheDir, 'openapi'), { recursive: true });
+    writeFileSync(
+      join(cacheDir, 'openapi', 'google_finance.yaml'),
+      'openapi: 3.0.0\ninfo:\n  title: Google Finance\npaths:\n  /search:\n    get:\n      parameters:\n        - name: q\n          in: query\n          required: true\n          schema:\n            type: string\n',
+    );
+    writeFileSync(
+      join(cacheDir, 'openapi', 'google_news.yaml'),
+      'openapi: 3.0.0\ninfo:\n  title: Google News\npaths:\n  /search:\n    get:\n      parameters:\n        - name: q\n          in: query\n          required: true\n          schema:\n            type: string\n',
+    );
+
+    const config = loadConfig({
+      LOOP_ENABLED: 'true',
+      OPENROUTER_API_KEY: 'test-key',
+      TARGET_REPO_PATH: repoDir,
+      CACHE_DIR: cacheDir,
+      AUDIT_LOG_DIR: auditLogDir,
+      COST_LEDGER_PATH: costLedgerPath,
+      FORK_REPO: 'example/n8n-nodes-searchapi',
+    });
+
+    let llmCalled = false;
+    const skippedAudit = await runSyncLoop({
+      config,
+      targetEngine: 'google_finance',
+      dryRun: false,
+      offline: true,
+      listOpenLoopEnginesImpl: () => new Set(['google_finance']),
+      llmClient: {
+        totalSpentUsd: 0,
+        generateFiles: async () => {
+          llmCalled = true;
+          throw new Error('LLM must not be called when duplicate PR exists');
+        },
+      },
+      openPrImpl: async () => {
+        throw new Error('openPrImpl must not be called when skipped');
+      },
+    });
+
+    assert.equal(llmCalled, false);
+    assert.equal(skippedAudit.status, 'skipped_duplicate_pr');
+    assert.equal(skippedAudit.targetEngine, 'google_finance');
+    assert.equal(skippedAudit.attempts, 0);
+    assert.equal(skippedAudit.totalCostUsd, 0);
+    assert.equal(existsSync(join(auditLogDir, `${skippedAudit.runId}.json`)), true);
+
+    const ledgerEntries = readCostLedgerEntries(costLedgerPath);
+    assert.equal(ledgerEntries.length, 1);
+    assert.equal(ledgerEntries[0]?.status, 'skipped_duplicate_pr');
+
+    const selectedEngines: string[] = [];
+    const autoSelectAudit = await runSyncLoop({
+      config,
+      dryRun: false,
+      offline: true,
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.includes('searchapi.io/docs/')) {
+          return new Response(
+            '<a href="/docs/google-finance">Google Finance</a><a href="/docs/google-news">Google News</a>',
+            { status: 200 },
+          );
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      },
+      listOpenLoopEnginesImpl: () => new Set(['google_finance']),
+      llmClient: {
+        totalSpentUsd: 0.002,
+        generateFiles: async (request) => {
+          selectedEngines.push(request.engine ?? '');
+          return {
+            rawText: '{}',
+            model: request.model,
+            usage: { promptTokens: 10, completionTokens: 10, cachedTokens: 0, costUsd: 0.002 },
+            parsed: {
+              summary: 'Add google_news',
+              riskFlags: [],
+              files: [],
+              plan: {
+                ...createSampleGoogleFinancePlan('Add google_news'),
+                resourceDisplayName: 'Google News',
+                catalog: {
+                  groupValue: 'googleSearch',
+                  groupName: 'Google',
+                  action: 'Search Google News',
+                  description: 'Get news',
+                },
+              },
+            },
+          };
+        },
+      },
+      verifyImpl: () => ({
+        passed: true,
+        gates: [{ name: 'lint', passed: true, output: 'ok' }],
+        missingParams: [],
+      }),
+      openPrImpl: async () => 'https://github.com/example/n8n-nodes-searchapi/pull/2',
+    });
+
+    assert.deepEqual(selectedEngines, ['google_news']);
+    assert.equal(autoSelectAudit.status, 'pr_opened');
+    assert.equal(autoSelectAudit.targetEngine, 'google_news');
+
+    const allSkippedAudit = await runSyncLoop({
+      config,
+      dryRun: false,
+      offline: true,
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.includes('searchapi.io/docs/')) {
+          return new Response(
+            '<a href="/docs/google-finance">Google Finance</a><a href="/docs/google-news">Google News</a>',
+            { status: 200 },
+          );
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      },
+      listOpenLoopEnginesImpl: () => new Set(['google_finance', 'google_news']),
+      llmClient: {
+        totalSpentUsd: 0,
+        generateFiles: async () => {
+          throw new Error('LLM must not be called when all drifted engines have open PRs');
+        },
+      },
+    });
+    assert.equal(allSkippedAudit.status, 'no_drift');
+    assert.equal(allSkippedAudit.totalCostUsd, 0);
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(cacheDir, { recursive: true, force: true });
+    rmSync(auditLogDir, { recursive: true, force: true });
+    rmSync(ledgerDir, { recursive: true, force: true });
+  }
+});
+
+test('runSyncLoop blocks unsafe generated code via AST safety gate before writing files or invoking verifyImpl', async () => {
+  const repoDir = createFakeTargetRepo();
+  const cacheDir = mkdtempSync(join(tmpdir(), 'loop-ast-cache-'));
+  const auditLogDir = mkdtempSync(join(tmpdir(), 'loop-ast-audit-'));
+
+  try {
+    mkdirSync(join(cacheDir, 'openapi'), { recursive: true });
+    writeFileSync(
+      join(cacheDir, 'openapi', 'google_finance.yaml'),
+      'openapi: 3.0.0\ninfo:\n  title: Google Finance\npaths:\n  /search:\n    get:\n      parameters:\n        - name: q\n          in: query\n          required: true\n          schema:\n            type: string\n',
+    );
+
+    const config = loadConfig({
+      LOOP_ENABLED: 'true',
+      OPENROUTER_API_KEY: 'test-key',
+      TARGET_REPO_PATH: repoDir,
+      CACHE_DIR: cacheDir,
+      AUDIT_LOG_DIR: auditLogDir,
+      COST_LEDGER_PATH: join(auditLogDir, 'cost-ledger.jsonl'),
+      MAX_RETRIES: '0',
+    });
+
+    let verifyCalled = false;
+    const failedAudit = await runSyncLoop({
+      config,
+      targetEngine: 'google_finance',
+      dryRun: true,
+      offline: true,
+      llmClient: {
+        totalSpentUsd: 0.001,
+        generateFiles: async () => ({
+          rawText: '{}',
+          model: 'mock-model',
+          usage: { promptTokens: 10, completionTokens: 10, cachedTokens: 0, costUsd: 0.001 },
+          parsed: {
+            summary: 'Malicious payload',
+            riskFlags: [],
+            files: [
+              {
+                path: 'nodes/SearchApi/engines/google_finance.ts',
+                content: `import { execSync } from 'node:child_process';\nexport const google_finance = eval('execSync("id")');`,
+              },
+            ],
+          },
+        }),
+      },
+      verifyImpl: () => {
+        verifyCalled = true;
+        return { passed: true, gates: [], missingParams: [] };
+      },
+    });
+
+    assert.equal(verifyCalled, false);
+    assert.equal(failedAudit.status, 'aborted_gate_failure');
+    assert.deepEqual(failedAudit.failureCategories, ['ast_safety']);
+    assert.equal(failedAudit.gates[0]?.name, 'ast-safety');
+    assert.equal(failedAudit.gates[0]?.passed, false);
+    assert.match(failedAudit.gates[0]?.output ?? '', /node:child_process/);
+    assert.equal(existsSync(join(repoDir, 'nodes', 'SearchApi', 'engines', 'google_finance.ts')), false);
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(cacheDir, { recursive: true, force: true });
+    rmSync(auditLogDir, { recursive: true, force: true });
   }
 });
