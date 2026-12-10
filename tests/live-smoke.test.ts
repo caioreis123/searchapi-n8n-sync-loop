@@ -85,6 +85,35 @@ test('buildSampleLiveQuery throws DeterministicSampleUnavailableError for opaque
   });
 });
 
+test('buildSampleLiveQuery includes optional query param, resolves term, and uses image URL for lens engines', () => {
+  const amazonSearchSpec = createSpec(
+    [{ name: 'q', type: 'string', required: false, description: 'Search query' }],
+    'amazon_search',
+  );
+  assert.deepEqual(buildSampleLiveQuery(amazonSearchSpec), {
+    engine: 'amazon_search',
+    q: 'coffee',
+  });
+
+  const appleAppStoreSpec = createSpec(
+    [{ name: 'term', type: 'string', required: true, description: 'Search term' }],
+    'apple_app_store',
+  );
+  assert.deepEqual(buildSampleLiveQuery(appleAppStoreSpec), {
+    engine: 'apple_app_store',
+    term: 'coffee',
+  });
+
+  const googleLensSpec = createSpec(
+    [{ name: 'url', type: 'string', required: true, description: 'Image URL' }],
+    'google_lens',
+  );
+  assert.deepEqual(buildSampleLiveQuery(googleLensSpec), {
+    engine: 'google_lens',
+    url: 'https://www.google.com/images/branding/googlelogo/2x/googlelogo_color_272x92dp.png',
+  });
+});
+
 test('runLiveApiSmokeTest skips cleanly when SEARCH_API_KEY is missing or deterministic sample is unavailable', async () => {
   const spec = createSpec([{ name: 'q', type: 'string', required: true, description: 'Query' }]);
   let fetchCalled = false;

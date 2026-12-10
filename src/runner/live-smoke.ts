@@ -15,15 +15,20 @@ const HTTP_STATUS_UNPROCESSABLE_ENTITY = 422;
 const SUCCESS_SEARCH_STATUS = 'Success';
 const PARAM_ENGINE = 'engine';
 const PARAM_API_KEY = 'api_key';
+const PARAM_URL = 'url';
 const REDACTED_SECRET = '[REDACTED]';
 const SKIPPED_NO_API_KEY_MESSAGE = 'Skipped (SEARCH_API_KEY not set).';
 const STALE_YAML_ERROR_PREFIX = 'Stale OpenAPI YAML or rejected parameter:';
 const MISSING_STATUS_LABEL = 'missing';
 const UNKNOWN_VALUE_LABEL = 'unknown';
+const IMAGE_URL_FALLBACK =
+  'https://www.google.com/images/branding/googlelogo/2x/googlelogo_color_272x92dp.png';
+const OPTIONAL_QUERY_PARAM_NAMES = ['q', 'query', 'term'] as const;
 
 const FALLBACK_REQUIRED_PARAM_VALUES: Record<string, string> = {
   q: 'coffee',
   query: 'coffee',
+  term: 'coffee',
   url: 'https://www.searchapi.io',
   location: 'New York,United States',
 };
@@ -81,6 +86,9 @@ function resolveRequiredParamSample(engine: string, param: SanitizedParam): stri
     return String(firstEnum);
   }
   if (!NON_DETERMINISTIC_PARAM_NAMES.has(param.name)) {
+    if (param.name === PARAM_URL && (engine.includes('lens') || engine.includes('image'))) {
+      return IMAGE_URL_FALLBACK;
+    }
     const fallbackValue = FALLBACK_REQUIRED_PARAM_VALUES[param.name];
     if (fallbackValue !== undefined) {
       return fallbackValue;
@@ -99,6 +107,21 @@ export function buildSampleLiveQuery(spec: EngineSpec): Record<string, string> {
       continue;
     }
     queryParams[param.name] = resolveRequiredParamSample(spec.engine, param);
+  }
+
+  const hasQueryParam = OPTIONAL_QUERY_PARAM_NAMES.some(
+    (paramName) => queryParams[paramName] !== undefined,
+  );
+  if (!hasQueryParam) {
+    const optionalQueryParam = OPTIONAL_QUERY_PARAM_NAMES
+      .map((paramName) => spec.params.find((candidate) => candidate.name === paramName))
+      .find((candidate): candidate is SanitizedParam => candidate !== undefined);
+    if (optionalQueryParam) {
+      queryParams[optionalQueryParam.name] = resolveRequiredParamSample(
+        spec.engine,
+        optionalQueryParam,
+      );
+    }
   }
 
   return queryParams;
