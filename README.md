@@ -37,6 +37,66 @@ Most of the work—discovering engines, caching OpenAPI specs, sanitizing descri
 5. **Repair Loop & Draft PR Handoff (`src/runner/loop.ts`, `src/handoff/pr.ts`):** Retries up to `MAX_RETRIES` (default `2`), escalates to `OPENROUTER_ESCALATION_MODEL`, writes JSON telemetry to `audit-logs/run-<timestamp>.json`, and opens a Draft PR on `FORK_REPO` via `gh` (never upstream).
 6. **Replay Evals (`src/evals/`):** Strips existing engines in isolated git worktrees and replays generation across models (configurable via `--models` or `EVAL_MODELS`) to measure gate pass rate, `Group Match`, parameter recall/precision, attempts, cost, and latency.
 
+## Example: What the LLM Actually Outputs (`EnginePlan` JSON)
+
+The LLM never writes TypeScript, imports, or unit tests directly. Instead, it returns a compact JSON object matching `ENGINE_PLAN_SCHEMA` (`src/generator/plan-schema.ts`):
+
+```json
+{
+  "summary": "Add DuckDuckGo News Search operation to the DuckDuckGo group.",
+  "riskFlags": [],
+  "resourceDisplayName": "DuckDuckGo News",
+  "catalog": {
+    "groupValue": "duckduckgo",
+    "groupName": "DuckDuckGo",
+    "action": "Search DuckDuckGo News",
+    "description": "Search news articles via DuckDuckGo News"
+  },
+  "params": [
+    {
+      "name": "q",
+      "displayName": "Search Query",
+      "description": "The search query for news articles",
+      "bucket": "top",
+      "collectionDisplayName": null,
+      "placeholder": "e.g. climate tech",
+      "omitWhenZero": false,
+      "optionLabels": null
+    },
+    {
+      "name": "locale",
+      "displayName": "Locale",
+      "description": "Region and language code for news results",
+      "bucket": "localization",
+      "collectionDisplayName": "Localization",
+      "placeholder": null,
+      "omitWhenZero": false,
+      "optionLabels": null
+    },
+    {
+      "name": "time_period",
+      "displayName": "Time Period",
+      "description": "Filter news articles by publication window",
+      "bucket": "filters",
+      "collectionDisplayName": "Filters",
+      "placeholder": null,
+      "omitWhenZero": false,
+      "optionLabels": [
+        { "value": "last_day", "label": "Last Day" },
+        { "value": "last_week", "label": "Last Week" },
+        { "value": "last_month", "label": "Last Month" }
+      ]
+    }
+  ]
+}
+```
+
+From this small JSON payload (~300–600 output tokens, `~$0.0007` on `openai/gpt-6-luna`), the deterministic generator (`src/generator/emit-engine.ts`, `src/generator/emit-test.ts`, `src/runner/apply.ts`) emits:
+
+- `nodes/SearchApi/engines/duckduckgo_news.ts` — full n8n `INodeProperties[]` definition with `routing.request.qs`, shared enum helpers, and docs notice
+- `test/duckduckgo_news.test.mjs` — zero-LLM unit test verifying v1/v2 catalog wiring and 100% OpenAPI parameter routing
+- Idempotent patches to `index.ts`, `groups.ts`, and `actions.ts`
+
 ## Safety Controls
 
 | Control | Env Var | Default | Behavior |
