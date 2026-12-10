@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseOpenApiSpec, extractOpenApiSlugsFromHtml } from '../src/openapi/parse.js';
@@ -306,4 +306,59 @@ paths:
   assert.equal(spec.params[0]?.enumNumeric, undefined);
   assert.ok(spec.params[1]?.example?.includes('[removed]'));
   assert.ok(!spec.params[1]?.example?.includes('\n'));
+});
+
+test('fetchOpenApiSpecs offline mode reads strictly from cached YAML without calling fetch and throws on missing engine', async () => {
+  const tempCacheDir = mkdtempSync(join(tmpdir(), 'openapi-offline-'));
+  let fetchCalled = false;
+  const strictNoFetch: typeof fetch = async () => {
+    fetchCalled = true;
+    throw new Error('fetch must not be called in offline mode');
+  };
+
+  try {
+    const openApiDir = join(tempCacheDir, 'openapi');
+    mkdirSync(openApiDir, { recursive: true });
+    writeFileSync(join(openApiDir, 'google_finance.yaml'), SAMPLE_YAML, 'utf8');
+    writeFileSync(
+      join(openApiDir, 'google_news.yaml'),
+      `openapi: 3.0.0\ninfo:\n  title: Google News API\npaths:\n  /search:\n    get:\n      parameters:\n        - name: q\n          in: query\n          required: true\n          schema:\n            type: string\n`,
+      'utf8',
+    );
+
+    const allCached = await fetchOpenApiSpecs({
+      cacheDir: tempCacheDir,
+      offline: true,
+      fetchImpl: strictNoFetch,
+    });
+    assert.equal(fetchCalled, false);
+    assert.deepEqual(
+      allCached.specs.map((spec) => spec.engine),
+      ['google_finance', 'google_news'],
+    );
+
+    const singleCached = await fetchOpenApiSpecs({
+      cacheDir: tempCacheDir,
+      engines: ['google_finance'],
+      offline: true,
+      fetchImpl: strictNoFetch,
+    });
+    assert.equal(fetchCalled, false);
+    assert.equal(singleCached.specs.length, 1);
+    assert.equal(singleCached.specs[0]?.engine, 'google_finance');
+
+    await assert.rejects(
+      () =>
+        fetchOpenApiSpecs({
+          cacheDir: tempCacheDir,
+          engines: ['missing_engine'],
+          offline: true,
+          fetchImpl: strictNoFetch,
+        }),
+      /Offline cache miss for engine "missing_engine"/,
+    );
+    assert.equal(fetchCalled, false);
+  } finally {
+    rmSync(tempCacheDir, { recursive: true, force: true });
+  }
 });

@@ -11,7 +11,8 @@
     "test": "tsx --test tests/*.test.ts",
     "detect": "tsx src/cli.ts detect",
     "run": "tsx src/cli.ts run",
-    "eval": "tsx src/cli.ts eval"
+    "eval": "tsx src/cli.ts eval",
+    "trace": "tsx src/cli.ts trace"
   },
   "dependencies": {
     "typescript": "^5.9.3",

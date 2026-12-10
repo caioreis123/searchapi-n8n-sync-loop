@@ -70,6 +70,8 @@ test('renderScorecardMarkdown renders a comparison table grouped by model', () =
   ]);
 
   assert.match(markdown, /\| Group Match \|/);
+  assert.match(markdown, /\| Pass Rate \(95% CI\) \|/);
+  assert.match(markdown, /\| Avg Duration \/ Engine \(ms\) \|/);
   assert.match(markdown, /\| Est\. Batch \(50%\) \|/);
   assert.match(markdown, /## Per-Model Summary/);
   assert.match(markdown, /anthropic\/claude-haiku-4\.5/);
@@ -78,6 +80,40 @@ test('renderScorecardMarkdown renders a comparison table grouped by model', () =
   assert.match(markdown, /\$0\.0075/);
   assert.match(markdown, /\| PASS \| PASS \|/);
   assert.match(markdown, /\| PASS \| FAIL \|/);
+  assert.ok(!markdown.includes('| Std Cost |'));
+
+  const multiRunMarkdown = renderScorecardMarkdown(
+    [
+      {
+        engine: 'google_news',
+        model: 'anthropic/claude-haiku-4.5',
+        passedGates: true,
+        groupMatch: true,
+        paramRecall: 1,
+        paramPrecision: 1,
+        attempts: 1,
+        costUsd: 0.01,
+        durationMs: 4000,
+        runIndex: 0,
+      },
+      {
+        engine: 'google_news',
+        model: 'anthropic/claude-haiku-4.5',
+        passedGates: false,
+        groupMatch: true,
+        paramRecall: 1,
+        paramPrecision: 1,
+        attempts: 2,
+        costUsd: 0.03,
+        durationMs: 6000,
+        runIndex: 1,
+      },
+    ],
+    { runs: 2 },
+  );
+  assert.match(multiRunMarkdown, /\| Std Cost \|/);
+  assert.match(multiRunMarkdown, /\$0\.0100/);
+  assert.match(multiRunMarkdown, /50\.0% \[/);
 });
 
 test('stripEngineFromCatalog removes multi-line ENGINE_ACTIONS entries and solitary ENGINE_GROUPS entries cleanly', () => {
@@ -591,6 +627,151 @@ test('runReplayEvals batch mode runs validateEnginePlan before emitting files an
     assert.equal(savedResults[0]?.attempts, 1);
   } finally {
     rmSync(gitRepoDir, { recursive: true, force: true });
+    rmSync(outputDir, { recursive: true, force: true });
+  }
+});
+
+test('runReplayEvals supports runs > 1, offline: true, and fails minPassRate gate after writing scorecard', async () => {
+  const gitRepoDir = mkdtempSync(join(tmpdir(), 'eval-variance-repo-'));
+  const cacheDir = mkdtempSync(join(tmpdir(), 'eval-variance-cache-'));
+  const outputDir = mkdtempSync(join(tmpdir(), 'eval-variance-out-'));
+
+  try {
+    mkdirSync(join(gitRepoDir, 'nodes', 'SearchApi', 'engines'), { recursive: true });
+    mkdirSync(join(gitRepoDir, 'nodes', 'SearchApi', 'shared'), { recursive: true });
+    mkdirSync(join(gitRepoDir, 'test'), { recursive: true });
+    mkdirSync(join(cacheDir, 'openapi'), { recursive: true });
+
+    writeFileSync(
+      join(gitRepoDir, 'nodes', 'SearchApi', 'engines', 'google_news.ts'),
+      `export const google_news = [{ routing: { request: { qs: { q: '={{$value}}' } } } }];`,
+    );
+    writeFileSync(
+      join(gitRepoDir, 'nodes', 'SearchApi', 'engines', 'index.ts'),
+      "export { google_news } from './google_news';\n",
+    );
+    writeFileSync(
+      join(gitRepoDir, 'nodes', 'SearchApi', 'shared', 'groups.ts'),
+      "export const ENGINE_GROUPS = [{ name: 'Google', value: 'googleSearch', engines: ['google_news'] }];\n",
+    );
+    writeFileSync(
+      join(gitRepoDir, 'nodes', 'SearchApi', 'shared', 'actions.ts'),
+      "export const ENGINE_ACTIONS = { google_news: [] };\n",
+    );
+    writeFileSync(join(gitRepoDir, 'test', 'bing-pagination.test.mjs'), '// example');
+    writeFileSync(
+      join(cacheDir, 'openapi', 'google_news.yaml'),
+      `openapi: 3.0.0\ninfo:\n  title: Google News\npaths:\n  /search:\n    get:\n      parameters:\n        - name: q\n          in: query\n          required: true\n          schema:\n            type: string\n`,
+      'utf8',
+    );
+
+    spawnSync('git', ['init'], { cwd: gitRepoDir });
+    spawnSync('git', ['config', 'user.name', 'Test'], { cwd: gitRepoDir });
+    spawnSync('git', ['config', 'user.email', 'test@example.com'], { cwd: gitRepoDir });
+    spawnSync('git', ['add', '.'], { cwd: gitRepoDir });
+    spawnSync('git', ['commit', '-m', 'init'], { cwd: gitRepoDir });
+
+    let openApiNetworkCalls = 0;
+    let verifyCounter = 0;
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes('searchapi.io/')) {
+        openApiNetworkCalls += 1;
+        throw new Error('searchapi.io must not be fetched when offline: true');
+      }
+      const body = JSON.parse(String(init?.body ?? '{}')) as { model: string };
+      return new Response(
+        JSON.stringify({
+          model: body.model,
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  summary: 'Add google_news',
+                  riskFlags: [],
+                  resourceDisplayName: 'Google News',
+                  catalog: {
+                    groupValue: 'googleSearch',
+                    groupName: 'Google',
+                    action: 'Search Google News',
+                    description: 'Search news',
+                  },
+                  params: [
+                    {
+                      name: 'q',
+                      displayName: 'Query',
+                      description: 'Search query.',
+                      bucket: 'top_level',
+                      collectionDisplayName: null,
+                      placeholder: null,
+                      omitWhenZero: false,
+                      optionLabels: null,
+                    },
+                  ],
+                }),
+              },
+            },
+          ],
+          usage: { prompt_tokens: 100, completion_tokens: 40, cost: 0.002 },
+        }),
+        { status: 200 },
+      );
+    };
+
+    const config = loadConfig({
+      TARGET_REPO_PATH: gitRepoDir,
+      CACHE_DIR: cacheDir,
+      OPENROUTER_API_KEY: 'test-key',
+      MAX_RETRIES: '0',
+    });
+
+    await assert.rejects(
+      () =>
+        runReplayEvals({
+          config,
+          models: ['anthropic/claude-haiku-4.5'],
+          fixtures: [{ engine: 'google_news', complexity: 'simple' }],
+          outputDir,
+          runs: 2,
+          offline: true,
+          minPassRate: 0.8,
+          fetchImpl: fakeFetch,
+          verifyImpl: () => {
+            verifyCounter += 1;
+            const passed = verifyCounter === 1;
+            return {
+              passed,
+              gates: [{ name: 'lint', passed, output: passed ? 'ok' : 'lint failed' }],
+              missingParams: [],
+            };
+          },
+        }),
+      /Eval pass-rate gate failed/,
+    );
+
+    assert.equal(openApiNetworkCalls, 0);
+    const savedResults = JSON.parse(readFileSync(join(outputDir, 'eval-results.json'), 'utf8')) as Array<{
+      runIndex?: number;
+      passedGates: boolean;
+    }>;
+    assert.equal(savedResults.length, 2);
+    assert.deepEqual(
+      savedResults.map((entry) => entry.runIndex),
+      [0, 1],
+    );
+    assert.deepEqual(
+      savedResults.map((entry) => entry.passedGates),
+      [true, false],
+    );
+
+    const scorecard = readFileSync(join(outputDir, 'scorecard.md'), 'utf8');
+    assert.match(scorecard, /\| Pass Rate \(95% CI\) \|/);
+    assert.match(scorecard, /\| Std Cost \|/);
+    assert.match(scorecard, /\| Avg Duration \/ Engine \(ms\) \|/);
+    assert.match(scorecard, /50\.0% \[/);
+  } finally {
+    rmSync(gitRepoDir, { recursive: true, force: true });
+    rmSync(cacheDir, { recursive: true, force: true });
     rmSync(outputDir, { recursive: true, force: true });
   }
 });

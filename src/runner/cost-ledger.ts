@@ -1,6 +1,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { LoopRunAudit } from './loop.js';
+import { isFailureCategory, type FailureCategory } from './trace.js';
 
 const UTF8_ENCODING = 'utf8';
 const COST_HISTORY_FILENAME = 'COST-HISTORY.md';
@@ -38,6 +39,7 @@ export interface CostLedgerEntry {
   totalCostUsd: number;
   prUrl?: string;
   alertReason?: 'cost_spike_10x' | 'max_cost_cap';
+  failureCategories?: FailureCategory[];
 }
 
 export function computeMedian(values: number[]): number {
@@ -90,6 +92,9 @@ function parseLedgerLine(rawLine: string): CostLedgerEntry | null {
       parsed.alertReason === REASON_COST_SPIKE_10X || parsed.alertReason === REASON_MAX_COST_CAP
         ? parsed.alertReason
         : undefined;
+    const failureCategories = Array.isArray(parsed.failureCategories)
+      ? parsed.failureCategories.filter((item): item is FailureCategory => isFailureCategory(item))
+      : undefined;
 
     return {
       runId: parsed.runId,
@@ -102,6 +107,7 @@ function parseLedgerLine(rawLine: string): CostLedgerEntry | null {
       totalCostUsd: parsed.totalCostUsd,
       ...(prUrl ? { prUrl } : {}),
       ...(alertReason ? { alertReason } : {}),
+      ...(failureCategories !== undefined ? { failureCategories } : {}),
     };
   } catch {
     return null;
@@ -141,6 +147,7 @@ export function appendCostLedgerEntry(ledgerPath: string, audit: LoopRunAudit): 
     totalCostUsd: audit.totalCostUsd,
     ...(audit.prUrl ? { prUrl: audit.prUrl } : {}),
     ...(audit.costAlert ? { alertReason: audit.costAlert.reason } : {}),
+    ...(audit.failureCategories !== undefined ? { failureCategories: [...audit.failureCategories] } : {}),
   };
 
   mkdirSync(dirname(ledgerPath), { recursive: true });

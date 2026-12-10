@@ -89,10 +89,12 @@ npm install
 # 1. Zero-LLM drift report (safe, $0 cost)
 npm run detect
 npm run detect -- --engine google_finance
+npm run detect -- --offline
 
 # 2. Run sync loop in dry-run mode (generates + verifies locally, no PR)
 LOOP_ENABLED=true npm run run -- --dry-run
 LOOP_ENABLED=true npm run run -- --engine google_finance --dry-run
+LOOP_ENABLED=true npm run run -- --engine google_finance --dry-run --offline
 LOOP_ENABLED=true LLM_PROVIDER=claude-cli npm run run -- --engine google_finance --dry-run
 
 # 3. Run full sync loop and open a Draft PR on FORK_REPO
@@ -101,10 +103,13 @@ LOOP_ENABLED=true FORK_REPO=your-user/n8n-nodes-searchapi npm run run
 # 4. Run replay evaluation suite across primary and escalation models (or custom --models)
 OPENROUTER_API_KEY=... npm run eval
 LLM_PROVIDER=claude-cli npm run eval
-LLM_PROVIDER=claude-cli npm run eval -- --models haiku,sonnet
+LLM_PROVIDER=claude-cli npm run eval -- --models haiku,sonnet --runs 3 --min-pass-rate 0.8 --offline
 ANTHROPIC_API_KEY=... npm run eval -- --batch --models=claude-haiku-4-5-20251001,claude-sonnet-4-5-20250929
 
-# 5. Run unit tests and TypeScript typecheck
+# 5. Render the 3-level ASCII trace tree from a run audit log
+npm run trace -- audit-logs/run-1234567890.json
+
+# 6. Run unit tests and TypeScript typecheck
 npm test
 npm run typecheck
 ```
@@ -130,7 +135,14 @@ The loop applies six cost-control principles across local runs, evals, and CI:
 - `redfin_search` (`medium`)
 - `youtube_comments` (`complex`)
 
-Each fixture is stripped from a detached git worktree, regenerated in `--dry-run` mode, verified against all 3 semantic plan gates (`catalog-group`, `omit-when-zero`, `ux-quality`) and 5 repo verification gates, and scored for `Group Match` plus parameter recall and precision against the ground-truth engine source. Pass `--models m1,m2,m3` (or `EVAL_MODELS`) to benchmark any comma-separated list of models. Results are written to `eval-output/scorecard.md` and `eval-output/eval-results.json`.
+Each fixture is stripped from a detached git worktree, regenerated in `--dry-run` mode, verified against all 3 semantic plan gates (`catalog-group`, `omit-when-zero`, `ux-quality`) and 5 repo verification gates, and scored for `Group Match` plus parameter recall and precision against the ground-truth engine source. Pass `--models m1,m2,m3` (or `EVAL_MODELS`) to benchmark any comma-separated list of models, `--runs <N>` to repeat each model/fixture pair and compute Wilson 95% CI (`Pass Rate (95% CI)`) plus `Std Cost`, `--min-pass-rate <0..1>` to fail CI (`exit 1`) if any model falls below threshold, and `--offline` to replay strictly from cached `.cache/openapi/*.yaml` files. Results are written to `eval-output/scorecard.md` and `eval-output/eval-results.json`.
+
+## Observability & Reproducibility
+
+- **Reproducibility Pins (`LoopRunAudit.pins`):** Every run records `targetRepoSha` (`git rev-parse HEAD` or `'unknown'`), `specSha256` (SHA-256 of the cached OpenAPI YAML or parsed spec), `promptVersion` (`PROMPT_VERSION`), `modelId`, and `temperature` (`0`).
+- **Offline Replay (`--offline`):** Forces `fetchOpenApiSpecs` across `detect`, `run`, and `eval` to read strictly from `.cache/openapi/<engine>.yaml` with zero network requests, failing fast with a clear error on cache miss.
+- **3-Level Structured Tracing (`src/runner/trace.ts`, `npm run trace`):** Each run records `trace: TraceSpan[]` across `run` -> `stage` (`detect`, `plan`, `validate_plan`, `emit`, `verify`, `handoff`) -> `attempt` (`attempt-0`, `attempt-1`, ...). Inspect any audit log as an ASCII tree with `npm run trace -- audit-logs/<runId>.json`.
+- **Failure Taxonomy (`FailureCategory`):** Gate and budget failures are classified into `schema_parse`, `catalog_group`, `omit_when_zero`, `ux_quality`, `enum_strict`, `eslint`, `tsc_build`, `unit_test`, `openapi_parity`, `budget_cap`, or `unknown`, and persisted in both `audit-logs/<runId>.json` and `metrics/cost-ledger.jsonl`.
 
 ### Live Benchmark Results (`SearchApi/n8n-nodes-searchapi@9c6642e`, `LLM_PROVIDER=claude-cli`)
 
@@ -167,7 +179,7 @@ Each fixture is stripped from a detached git worktree, regenerated in `--dry-run
 
 #### 4-Provider Cross-Vendor Benchmark (v3 + Semantic Plan Gates, OpenRouter, `c25c81f`)
 
-| Model | Gates Passed | Group Match | Total Sync Cost (5 engines) | Avg / Engine | Est. Batch / Engine (50%) | Est. All 298 Engines (Sync / Batch) | Avg Duration (ms) |
+| Model | Gates Passed | Group Match | Total Sync Cost (5 engines) | Avg / Engine | Est. Batch / Engine (50%) | Est. All 298 Engines (Sync / Batch) | Avg Duration / Engine (ms) |
 |---|---|---|---:|---:|---:|---:|---:|
 | **`openai/gpt-6-luna`** *(winner)* | **`5/5`** (all attempt 1) | **`5/5`** | **`$0.0037`** | **`$0.0007`** | **`$0.0004`** | **`$0.22` / `$0.11`** | **`12023`** |
 | `anthropic/claude-haiku-5.5` | `5/5` | `5/5` | `$0.0128` | `$0.0026` | `$0.0013` | `$0.77` / `$0.39` | `20729` |

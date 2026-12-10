@@ -4,6 +4,8 @@ import { extractParamMetasFromEngineSource } from '../generator/patch-engine.js'
 import type { EnginePlan } from '../generator/plan-schema.js';
 import type { EngineSpec, SanitizedParam } from '../openapi/parse.js';
 
+export const PROMPT_VERSION = 'v3-plan-1';
+
 const JSON_INDENT_SPACES = 2;
 const MAX_GATE_FAILURE_LENGTH = 4000;
 const SECTION_SEPARATOR = '\n\n';

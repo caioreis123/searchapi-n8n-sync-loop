@@ -87,36 +87,52 @@ test('assertWithinBudget throws when spentUsd meets or exceeds maxCostUsd', () =
   assert.throws(() => assertWithinBudget(0.75, 0.5), /Budget cap exceeded/);
 });
 
-test('parseCliArgs supports --engine, --engine=, --dry-run, --batch, --models, and --models= and rejects missing or invalid values', () => {
+test('parseCliArgs supports --engine, --dry-run, --batch, --offline, --models, --runs, --min-pass-rate, and trace path and rejects invalid values', () => {
   assert.deepEqual(parseCliArgs(['node', 'cli.ts', 'detect', '--engine', 'google_finance']), {
     command: 'detect',
     targetEngine: 'google_finance',
     dryRun: false,
     batch: false,
+    offline: false,
     models: undefined,
+    runs: 1,
+    minPassRate: undefined,
+    traceFilePath: undefined,
   });
-  assert.deepEqual(parseCliArgs(['node', 'cli.ts', 'run', '--engine=google_jobs', '--dry-run']), {
+  assert.deepEqual(parseCliArgs(['node', 'cli.ts', 'run', '--engine=google_jobs', '--dry-run', '--offline']), {
     command: 'run',
     targetEngine: 'google_jobs',
     dryRun: true,
     batch: false,
+    offline: true,
     models: undefined,
+    runs: 1,
+    minPassRate: undefined,
+    traceFilePath: undefined,
   });
-  assert.deepEqual(parseCliArgs(['node', 'cli.ts', 'eval', '--batch']), {
+  assert.deepEqual(parseCliArgs(['node', 'cli.ts', 'eval', '--batch', '--runs', '3', '--min-pass-rate', '0.8']), {
     command: 'eval',
     targetEngine: undefined,
     dryRun: false,
     batch: true,
+    offline: false,
     models: undefined,
+    runs: 3,
+    minPassRate: 0.8,
+    traceFilePath: undefined,
   });
   assert.deepEqual(
-    parseCliArgs(['node', 'cli.ts', 'eval', '--models', 'haiku, sonnet ,opus']),
+    parseCliArgs(['node', 'cli.ts', 'eval', '--models', 'haiku, sonnet ,opus', '--runs=2', '--min-pass-rate=1']),
     {
       command: 'eval',
       targetEngine: undefined,
       dryRun: false,
       batch: false,
+      offline: false,
       models: ['haiku', 'sonnet', 'opus'],
+      runs: 2,
+      minPassRate: 1,
+      traceFilePath: undefined,
     },
   );
   assert.deepEqual(
@@ -126,9 +142,24 @@ test('parseCliArgs supports --engine, --engine=, --dry-run, --batch, --models, a
       targetEngine: undefined,
       dryRun: false,
       batch: false,
+      offline: false,
       models: ['anthropic/claude-haiku-4.5', 'openai/gpt-4o'],
+      runs: 1,
+      minPassRate: undefined,
+      traceFilePath: undefined,
     },
   );
+  assert.deepEqual(parseCliArgs(['node', 'cli.ts', 'trace', 'audit-logs/run-123.json']), {
+    command: 'trace',
+    targetEngine: undefined,
+    dryRun: false,
+    batch: false,
+    offline: false,
+    models: undefined,
+    runs: 1,
+    minPassRate: undefined,
+    traceFilePath: 'audit-logs/run-123.json',
+  });
 
   assert.throws(() => parseCliArgs(['node', 'cli.ts', 'run', '--engine']), /--engine requires a value/);
   assert.throws(() => parseCliArgs(['node', 'cli.ts', 'run', '--engine', '--dry-run']), /--engine requires a value/);
@@ -139,6 +170,14 @@ test('parseCliArgs supports --engine, --engine=, --dry-run, --batch, --models, a
   assert.throws(() => parseCliArgs(['node', 'cli.ts', 'eval', '--models', '--batch']), /--models requires a value/);
   assert.throws(() => parseCliArgs(['node', 'cli.ts', 'eval', '--models=']), /--models= requires a non-empty value/);
   assert.throws(() => parseCliArgs(['node', 'cli.ts', 'eval', '--models', ' , ']), /--models requires at least one model/);
+  assert.throws(() => parseCliArgs(['node', 'cli.ts', 'eval', '--runs']), /--runs requires an integer/);
+  assert.throws(() => parseCliArgs(['node', 'cli.ts', 'eval', '--runs', '0']), /integer >= 1/);
+  assert.throws(() => parseCliArgs(['node', 'cli.ts', 'eval', '--runs=1.5']), /integer >= 1/);
+  assert.throws(() => parseCliArgs(['node', 'cli.ts', 'eval', '--runs=']), /--runs= requires a non-empty value/);
+  assert.throws(() => parseCliArgs(['node', 'cli.ts', 'eval', '--min-pass-rate']), /--min-pass-rate requires a value/);
+  assert.throws(() => parseCliArgs(['node', 'cli.ts', 'eval', '--min-pass-rate', '1.2']), /between 0 and 1/);
+  assert.throws(() => parseCliArgs(['node', 'cli.ts', 'eval', '--min-pass-rate=-0.1']), /between 0 and 1/);
+  assert.throws(() => parseCliArgs(['node', 'cli.ts', 'eval', '--min-pass-rate=']), /--min-pass-rate= requires a non-empty value/);
 });
 
 test('resolveEvalModels prefers CLI --models and falls back to EVAL_MODELS env var', () => {

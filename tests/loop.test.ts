@@ -1,11 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadConfig } from '../src/config.js';
+import { PROMPT_VERSION } from '../src/llm/prompt.js';
 import { runSyncLoop } from '../src/runner/loop.js';
+import { renderAsciiTraceTree } from '../src/runner/trace.js';
 import { OpenRouterClient } from '../src/llm/openrouter.js';
 import { extractOwnerRepoFromRemoteUrl, openDraftPr } from '../src/handoff/pr.js';
 import type { EngineSpec } from '../src/openapi/parse.js';
@@ -1391,6 +1394,142 @@ test('runSyncLoop uses costLedgerPath baseline when auditLogDir is empty and ski
     assert.equal(existsSync(join(ledgerDir, 'COST-HISTORY.md')), true);
     const ledgerLines = readFileSync(costLedgerPath, 'utf8').trim().split('\n');
     assert.equal(ledgerLines.length, 2);
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(cacheDir, { recursive: true, force: true });
+    rmSync(auditLogDir, { recursive: true, force: true });
+    rmSync(ledgerDir, { recursive: true, force: true });
+  }
+});
+
+test('runSyncLoop records reproducibility pins, 3-level trace spans, failureCategories, and supports offline: true', async () => {
+  const repoDir = createFakeTargetRepo();
+  const cacheDir = mkdtempSync(join(tmpdir(), 'loop-obs-cache-'));
+  const auditLogDir = mkdtempSync(join(tmpdir(), 'loop-obs-audit-'));
+  const ledgerDir = mkdtempSync(join(tmpdir(), 'loop-obs-ledger-'));
+  const costLedgerPath = join(ledgerDir, 'cost-ledger.jsonl');
+  const cachedYaml = `openapi: 3.0.0\ninfo:\n  title: Google Finance\npaths:\n  /search:\n    get:\n      parameters:\n        - name: q\n          in: query\n          required: true\n          schema:\n            type: string\n`;
+  const expectedSpecSha = createHash('sha256').update(cachedYaml, 'utf8').digest('hex');
+
+  try {
+    spawnSync('git', ['init'], { cwd: repoDir });
+    spawnSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir });
+    spawnSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
+    spawnSync('git', ['add', '.'], { cwd: repoDir });
+    spawnSync('git', ['commit', '-m', 'init'], { cwd: repoDir });
+    const expectedRepoSha = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).stdout.trim();
+
+    mkdirSync(join(cacheDir, 'openapi'), { recursive: true });
+    writeFileSync(join(cacheDir, 'openapi', 'google_finance.yaml'), cachedYaml, 'utf8');
+
+    let searchApiFetched = false;
+    let verifyCalls = 0;
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes('searchapi.io/')) {
+        searchApiFetched = true;
+        throw new Error('searchapi.io must not be fetched when offline: true');
+      }
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        model: string;
+        response_format?: { json_schema?: { name?: string } };
+      };
+      return new Response(
+        JSON.stringify(buildOpenRouterLlmResponseForSchema(body, 'Offline pin run', 0.004)),
+        { status: 200 },
+      );
+    };
+
+    const config = loadConfig({
+      LOOP_ENABLED: 'true',
+      OPENROUTER_API_KEY: 'test-key',
+      TARGET_REPO_PATH: repoDir,
+      CACHE_DIR: cacheDir,
+      AUDIT_LOG_DIR: auditLogDir,
+      COST_LEDGER_PATH: costLedgerPath,
+      MAX_RETRIES: '1',
+    });
+
+    const successAudit = await runSyncLoop({
+      config,
+      targetEngine: 'google_finance',
+      dryRun: true,
+      offline: true,
+      fetchImpl: fakeFetch,
+      verifyImpl: () => {
+        verifyCalls += 1;
+        return verifyCalls === 1
+          ? { passed: false, gates: [{ name: 'lint', passed: false, output: 'lint failed' }], missingParams: [] }
+          : { passed: true, gates: [{ name: 'lint', passed: true, output: 'ok' }], missingParams: [] };
+      },
+    });
+
+    assert.equal(searchApiFetched, false);
+    assert.equal(successAudit.status, 'verified_dry_run');
+    assert.deepEqual(successAudit.pins, {
+      targetRepoSha: expectedRepoSha,
+      specSha256: expectedSpecSha,
+      promptVersion: PROMPT_VERSION,
+      modelId: 'anthropic/claude-sonnet-4.5',
+      temperature: 0,
+    });
+    assert.deepEqual(successAudit.failureCategories, []);
+
+    const spans = successAudit.trace ?? [];
+    assert.ok(spans.some((span) => span.level === 'run' && span.status === 'ok'));
+    assert.deepEqual(
+      spans.filter((span) => span.level === 'stage').map((span) => span.name),
+      ['detect', 'plan', 'validate_plan', 'emit', 'verify', 'handoff'],
+    );
+    assert.deepEqual(
+      spans.filter((span) => span.level === 'attempt' && span.parentSpanId?.endsWith(':verify')).map((span) => ({
+        name: span.name,
+        status: span.status,
+      })),
+      [
+        { name: 'attempt-0', status: 'error' },
+        { name: 'attempt-1', status: 'ok' },
+      ],
+    );
+    const renderedTree = renderAsciiTraceTree(spans);
+    assert.ok(renderedTree.includes('[run]'));
+    assert.ok(renderedTree.includes('[stage] verify'));
+    assert.ok(renderedTree.includes('[attempt] attempt-0 (error'));
+
+    const nonGitRepoDir = createFakeTargetRepo();
+    try {
+      const failedAudit = await runSyncLoop({
+        config: {
+          ...config,
+          targetRepoPath: nonGitRepoDir,
+          maxRetries: 0,
+        },
+        targetEngine: 'google_finance',
+        dryRun: true,
+        offline: true,
+        fetchImpl: fakeFetch,
+        verifyImpl: () => ({
+          passed: false,
+          gates: [
+            { name: 'lint', passed: false, output: 'ESLint failure' },
+            { name: 'openapi-parity', passed: false, output: 'Missing params: q' },
+          ],
+          missingParams: ['q'],
+        }),
+      });
+
+      assert.equal(failedAudit.status, 'aborted_gate_failure');
+      assert.equal(failedAudit.pins?.targetRepoSha, 'unknown');
+      assert.equal(failedAudit.pins?.specSha256, expectedSpecSha);
+      assert.deepEqual(failedAudit.failureCategories, ['eslint', 'openapi_parity']);
+
+      const ledgerLines = readFileSync(costLedgerPath, 'utf8').trim().split('\n');
+      assert.equal(ledgerLines.length, 2);
+      const failedLedgerEntry = JSON.parse(ledgerLines[1]!) as { failureCategories?: string[] };
+      assert.deepEqual(failedLedgerEntry.failureCategories, ['eslint', 'openapi_parity']);
+    } finally {
+      rmSync(nonGitRepoDir, { recursive: true, force: true });
+    }
   } finally {
     rmSync(repoDir, { recursive: true, force: true });
     rmSync(cacheDir, { recursive: true, force: true });

@@ -228,3 +228,24 @@ test('computeBaselineCostUsd prioritizes costLedgerPath last 20 qualifying entri
     rmSync(tempRoot, { recursive: true, force: true });
   }
 });
+
+test('appendCostLedgerEntry and readCostLedgerEntries preserve failureCategories', () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'cost-ledger-failures-'));
+  try {
+    const ledgerPath = join(tempRoot, 'cost-ledger.jsonl');
+    const saved = appendCostLedgerEntry(
+      ledgerPath,
+      buildSampleAudit({
+        runId: 'run-fail-cat',
+        status: 'aborted_gate_failure',
+        failureCategories: ['catalog_group', 'eslint'],
+      }),
+    );
+    assert.deepEqual(saved.failureCategories, ['catalog_group', 'eslint']);
+    const loaded = readCostLedgerEntries(ledgerPath);
+    assert.equal(loaded.length, 1);
+    assert.deepEqual(loaded[0]?.failureCategories, ['catalog_group', 'eslint']);
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});

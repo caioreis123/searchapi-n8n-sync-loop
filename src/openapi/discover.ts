@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { assertValidEngineName, EngineSpec, extractOpenApiSlugsFromHtml, parseOpenApiSpec } from './parse.js';
 
@@ -7,6 +7,7 @@ const DOCS_INDEX_URL = `${DOCS_BASE_URL}/google`;
 const OPENAPI_BASE_URL = 'https://www.searchapi.io/openapi';
 const OPENAPI_SUBDIR = 'openapi';
 const OPENAPI_HEADER_MARKER = 'openapi:';
+const YAML_EXTENSION = '.yaml';
 const HTTP_STATUS_NOT_MODIFIED = 304;
 const HEADER_IF_NONE_MATCH = 'If-None-Match';
 const HEADER_ETAG = 'etag';
@@ -63,15 +64,70 @@ async function resolveDocsUrl(
   return `${DOCS_BASE_URL}/${hyphenatedSlug}-api`;
 }
 
+function readOfflineOpenApiSpecs(options: {
+  openApiDir: string;
+  engines?: string[];
+}): EngineSpec[] {
+  const { openApiDir, engines } = options;
+  if (engines && engines.length > 0) {
+    const specs: EngineSpec[] = [];
+    for (const engine of engines) {
+      assertValidEngineName(engine);
+      const yamlPath = join(openApiDir, `${engine}${YAML_EXTENSION}`);
+      if (!existsSync(yamlPath)) {
+        throw new Error(
+          `Offline cache miss for engine "${engine}": expected OpenAPI spec at ${yamlPath}.`,
+        );
+      }
+      const yamlContent = readFileSync(yamlPath, UTF8_ENCODING);
+      if (!yamlContent.includes(OPENAPI_HEADER_MARKER)) {
+        throw new Error(
+          `Offline cache invalid for engine "${engine}": ${yamlPath} is missing "${OPENAPI_HEADER_MARKER}".`,
+        );
+      }
+      specs.push(parseOpenApiSpec(engine, yamlContent));
+    }
+    return specs;
+  }
+
+  if (!existsSync(openApiDir)) {
+    return [];
+  }
+
+  const yamlFiles = readdirSync(openApiDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(YAML_EXTENSION))
+    .map((entry) => entry.name)
+    .sort();
+
+  const specs: EngineSpec[] = [];
+  for (const fileName of yamlFiles) {
+    const engine = fileName.slice(0, -YAML_EXTENSION.length);
+    assertValidEngineName(engine);
+    const yamlContent = readFileSync(join(openApiDir, fileName), UTF8_ENCODING);
+    if (yamlContent.includes(OPENAPI_HEADER_MARKER)) {
+      specs.push(parseOpenApiSpec(engine, yamlContent));
+    }
+  }
+  return specs;
+}
+
 export async function fetchOpenApiSpecs(options: {
   cacheDir: string;
   engines?: string[];
   fetchImpl?: typeof fetch;
   delayMs?: number;
+  offline?: boolean;
 }): Promise<{ specs: EngineSpec[]; openApiDir: string }> {
+  const openApiDir = join(options.cacheDir, OPENAPI_SUBDIR);
+  if (options.offline === true) {
+    return {
+      specs: readOfflineOpenApiSpecs({ openApiDir, engines: options.engines }),
+      openApiDir,
+    };
+  }
+
   const fetchFn = options.fetchImpl ?? fetch;
   const delayMs = options.delayMs ?? DEFAULT_DELAY_MS;
-  const openApiDir = join(options.cacheDir, OPENAPI_SUBDIR);
   mkdirSync(openApiDir, { recursive: true });
 
   let candidateEngines = options.engines;

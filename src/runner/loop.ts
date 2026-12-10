@@ -1,3 +1,5 @@
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
@@ -18,6 +20,7 @@ import {
   buildPlanPrompts,
   buildPlanRepairPrompt,
   buildRepairPrompt,
+  PROMPT_VERSION,
   type ExistingCollectionSummary,
   type GenerationPrompts,
 } from '../llm/prompt.js';
@@ -39,6 +42,13 @@ import {
   type CostAlert,
 } from './cost-guard.js';
 import { appendCostLedgerEntry, writeCostHistoryMarkdown } from './cost-ledger.js';
+import {
+  classifyGateFailure,
+  type FailureCategory,
+  type TraceAttributeValue,
+  type TraceSpan,
+  type TraceSpanStatus,
+} from './trace.js';
 import { runVerificationGates, type GateResult } from './verify.js';
 import { openDraftPr } from '../handoff/pr.js';
 
@@ -49,6 +59,7 @@ const JSON_INDENT_SPACES = 2;
 const UTF8_ENCODING = 'utf8';
 const ENGINES_DIR_PREFIX = 'nodes/SearchApi/engines';
 const TYPESCRIPT_EXTENSION = '.ts';
+const YAML_EXTENSION = '.yaml';
 const ENGINES_INDEX_PATH = `${ENGINES_DIR_PREFIX}/index.ts`;
 const GROUPS_CATALOG_PATH = 'nodes/SearchApi/shared/groups.ts';
 const ACTIONS_CATALOG_PATH = 'nodes/SearchApi/shared/actions.ts';
@@ -59,6 +70,26 @@ const MODE_PLAN: LlmGenerationMode = 'plan';
 const MODE_PATCH: LlmGenerationMode = 'patch';
 const BUDGET_CAP_ERROR_PREFIX = 'Budget cap exceeded';
 const COST_LEDGER_FILENAME = 'cost-ledger.jsonl';
+const GIT_COMMAND = 'git';
+const UNKNOWN_REPO_SHA = 'unknown';
+const SHA256_ALGORITHM = 'sha256';
+const HEX_ENCODING = 'hex';
+const DETERMINISTIC_TEMPERATURE = 0;
+const STAGE_DETECT = 'detect';
+const STAGE_PLAN = 'plan';
+const STAGE_VALIDATE_PLAN = 'validate_plan';
+const STAGE_EMIT = 'emit';
+const STAGE_VERIFY = 'verify';
+const STAGE_HANDOFF = 'handoff';
+const ATTEMPT_PREFIX = 'attempt-';
+
+export interface ReproducibilityPins {
+  targetRepoSha: string;
+  specSha256: string;
+  promptVersion: string;
+  modelId: string;
+  temperature: number;
+}
 
 export interface LoopRunAudit {
   runId: string;
@@ -72,6 +103,9 @@ export interface LoopRunAudit {
   gates: GateResult[];
   prUrl?: string;
   costAlert?: CostAlert;
+  pins?: ReproducibilityPins;
+  trace?: TraceSpan[];
+  failureCategories?: FailureCategory[];
 }
 
 function writeAuditLog(auditLogDir: string, audit: LoopRunAudit): void {
@@ -227,10 +261,162 @@ export function buildPlanPromptsForRepo(options: {
   });
 }
 
+function resolveTargetRepoSha(targetRepoPath: string): string {
+  const result = spawnSync(GIT_COMMAND, ['rev-parse', 'HEAD'], {
+    cwd: targetRepoPath,
+    encoding: UTF8_ENCODING,
+  });
+  const sha = result.stdout?.trim();
+  return result.status === 0 && sha ? sha : UNKNOWN_REPO_SHA;
+}
+
+function computeSpecSha256(
+  openApiDir: string,
+  targetSpec: EngineSpec | undefined,
+  fallbackSpecs: EngineSpec[],
+): string {
+  if (targetSpec) {
+    const yamlPath = join(openApiDir, `${targetSpec.engine}${YAML_EXTENSION}`);
+    const content = existsSync(yamlPath) ? readFileSync(yamlPath, UTF8_ENCODING) : JSON.stringify(targetSpec);
+    return createHash(SHA256_ALGORITHM).update(content, UTF8_ENCODING).digest(HEX_ENCODING);
+  }
+  return createHash(SHA256_ALGORITHM).update(JSON.stringify(fallbackSpecs), UTF8_ENCODING).digest(HEX_ENCODING);
+}
+
+function collectFailureCategories(gates: GateResult[], includeBudgetCap = false): FailureCategory[] {
+  const categories: FailureCategory[] = [];
+  for (const gate of gates) {
+    if (!gate.passed) {
+      const category = classifyGateFailure(gate.name, gate.output);
+      if (!categories.includes(category)) {
+        categories.push(category);
+      }
+    }
+  }
+  if (includeBudgetCap && !categories.includes('budget_cap')) {
+    categories.push('budget_cap');
+  }
+  return categories;
+}
+
+interface StageTraceAccumulator {
+  stageName: string;
+  stageSpanId: string;
+  startedAt: string;
+  startedMs: number;
+  endedMs: number;
+  status: TraceSpanStatus;
+  attributes?: Record<string, TraceAttributeValue>;
+  attempts: TraceSpan[];
+}
+
+function createTraceCollector(runId: string, runStartedMs: number) {
+  const runSpanId = `${runId}:run`;
+  const runStartedAt = new Date(runStartedMs).toISOString();
+  const stageOrder = [STAGE_DETECT, STAGE_PLAN, STAGE_VALIDATE_PLAN, STAGE_EMIT, STAGE_VERIFY, STAGE_HANDOFF];
+  const stages = new Map<string, StageTraceAccumulator>();
+
+  function ensureStage(stageName: string, startedMs: number): StageTraceAccumulator {
+    const existing = stages.get(stageName);
+    if (existing) {
+      return existing;
+    }
+    const created: StageTraceAccumulator = {
+      stageName,
+      stageSpanId: `${runId}:stage:${stageName}`,
+      startedAt: new Date(startedMs).toISOString(),
+      startedMs,
+      endedMs: startedMs,
+      status: 'ok',
+      attempts: [],
+    };
+    stages.set(stageName, created);
+    return created;
+  }
+
+  function recordStageSpan(
+    stageName: string,
+    startedMs: number,
+    endedMs: number,
+    status: TraceSpanStatus,
+    attributes?: Record<string, TraceAttributeValue>,
+  ): void {
+    const stage = ensureStage(stageName, startedMs);
+    stage.endedMs = endedMs;
+    stage.status = status;
+    stage.attributes = attributes;
+  }
+
+  function recordAttemptSpan(
+    stageName: string,
+    attemptIndex: number,
+    startedMs: number,
+    endedMs: number,
+    status: TraceSpanStatus,
+    attributes?: Record<string, TraceAttributeValue>,
+  ): void {
+    const stage = ensureStage(stageName, startedMs);
+    stage.endedMs = endedMs;
+    stage.status = status;
+    stage.attempts.push({
+      spanId: `${stage.stageSpanId}:${ATTEMPT_PREFIX}${attemptIndex}`,
+      parentSpanId: stage.stageSpanId,
+      level: 'attempt',
+      name: `${ATTEMPT_PREFIX}${attemptIndex}`,
+      startedAt: new Date(startedMs).toISOString(),
+      durationMs: Math.max(0, endedMs - startedMs),
+      status,
+      ...(attributes ? { attributes } : {}),
+    });
+  }
+
+  function buildSpans(
+    runStatus: TraceSpanStatus,
+    runAttributes?: Record<string, TraceAttributeValue>,
+  ): TraceSpan[] {
+    const completedMs = Date.now();
+    const result: TraceSpan[] = [
+      {
+        spanId: runSpanId,
+        parentSpanId: null,
+        level: 'run',
+        name: runId,
+        startedAt: runStartedAt,
+        durationMs: Math.max(0, completedMs - runStartedMs),
+        status: runStatus,
+        ...(runAttributes ? { attributes: runAttributes } : {}),
+      },
+    ];
+
+    for (const stageName of stageOrder) {
+      const stage = stages.get(stageName);
+      if (!stage) {
+        continue;
+      }
+      result.push({
+        spanId: stage.stageSpanId,
+        parentSpanId: runSpanId,
+        level: 'stage',
+        name: stage.stageName,
+        startedAt: stage.startedAt,
+        durationMs: Math.max(0, stage.endedMs - stage.startedMs),
+        status: stage.status,
+        ...(stage.attributes ? { attributes: stage.attributes } : {}),
+      });
+      result.push(...stage.attempts);
+    }
+
+    return result;
+  }
+
+  return { recordStageSpan, recordAttemptSpan, buildSpans };
+}
+
 export async function runSyncLoop(options: {
   config: LoopConfig;
   targetEngine?: string;
   dryRun?: boolean;
+  offline?: boolean;
   fetchImpl?: typeof fetch;
   llmClient?: LlmClient;
   openRouterClient?: OpenRouterClient;
@@ -240,12 +426,18 @@ export async function runSyncLoop(options: {
 }): Promise<LoopRunAudit> {
   assertLoopEnabled(options.config);
 
-  const runId = `${RUN_ID_PREFIX}${Date.now()}`;
-  const timestamp = new Date().toISOString();
+  const runStartedMs = Date.now();
+  const runId = `${RUN_ID_PREFIX}${runStartedMs}`;
+  const timestamp = new Date(runStartedMs).toISOString();
+  const traceCollector = createTraceCollector(runId, runStartedMs);
+  const targetRepoSha = resolveTargetRepoSha(options.config.targetRepoPath);
+
+  const detectStartedMs = Date.now();
   const { specs, openApiDir } = await fetchOpenApiSpecs({
     cacheDir: options.config.cacheDir,
     engines: options.targetEngine ? [options.targetEngine] : undefined,
     fetchImpl: options.fetchImpl,
+    offline: options.offline,
   });
 
   const repoEngines = inspectTargetRepo(options.config.targetRepoPath);
@@ -253,6 +445,12 @@ export async function runSyncLoop(options: {
 
   const selectedEngineName =
     options.targetEngine ?? drift.missingEngines[0] ?? drift.parameterDrift[0]?.engine ?? null;
+  traceCollector.recordStageSpan(STAGE_DETECT, detectStartedMs, Date.now(), 'ok', {
+    selectedEngine: selectedEngineName,
+    specCount: specs.length,
+    missingCount: drift.missingEngines.length,
+    driftCount: drift.parameterDrift.length,
+  });
 
   if (!selectedEngineName) {
     const noDriftAudit: LoopRunAudit = {
@@ -265,6 +463,15 @@ export async function runSyncLoop(options: {
       totalTokens: 0,
       totalCostUsd: 0,
       gates: [],
+      pins: {
+        targetRepoSha,
+        specSha256: computeSpecSha256(openApiDir, undefined, specs),
+        promptVersion: PROMPT_VERSION,
+        modelId: options.config.primaryModel,
+        temperature: DETERMINISTIC_TEMPERATURE,
+      },
+      trace: traceCollector.buildSpans('ok', { status: 'no_drift' }),
+      failureCategories: [],
     };
     recordRunAudit(options.config, noDriftAudit);
     return noDriftAudit;
@@ -274,6 +481,7 @@ export async function runSyncLoop(options: {
   if (!targetSpec) {
     throw new Error(`OpenAPI spec not found for engine "${selectedEngineName}".`);
   }
+  const specSha256 = computeSpecSha256(openApiDir, targetSpec, specs);
 
   const existingEngineInfo = repoEngines.get(selectedEngineName);
   const driftItem = drift.parameterDrift.find((entry) => entry.engine === selectedEngineName);
@@ -338,6 +546,14 @@ export async function runSyncLoop(options: {
   let lastRiskFlags: string[] = [];
   const totalAttempts = options.config.maxRetries + 1;
 
+  const buildPins = (): ReproducibilityPins => ({
+    targetRepoSha,
+    specSha256,
+    promptVersion: PROMPT_VERSION,
+    modelId: modelsUsed[modelsUsed.length - 1] ?? options.config.primaryModel,
+    temperature: DETERMINISTIC_TEMPERATURE,
+  });
+
   try {
     for (let attempt = 0; attempt < totalAttempts; attempt += 1) {
       const model = attempt === 0 ? options.config.primaryModel : options.config.escalationModel;
@@ -349,20 +565,37 @@ export async function runSyncLoop(options: {
           ? currentPlanUserPrompt
           : (currentPatchUserPrompt ?? attemptPrompts.userPrompt);
 
-      assertWithinBudget(client.totalSpentUsd, effectiveCapUsd);
+      const planAttemptStartedMs = Date.now();
+      let response;
+      try {
+        assertWithinBudget(client.totalSpentUsd, effectiveCapUsd);
 
-      const response = await client.generateFiles({
-        model,
-        engine: selectedEngineName,
-        mode: attemptMode,
-        systemPrompt: attemptPrompts.systemPrompt,
-        sharedContextPrompt: attemptPrompts.sharedContextPrompt,
-        userPrompt,
-      });
-      modelsUsed.push(model);
-      completedAttempts += 1;
-      totalTokens += response.usage.promptTokens + response.usage.completionTokens;
-      assertWithinBudget(client.totalSpentUsd, effectiveCapUsd);
+        response = await client.generateFiles({
+          model,
+          engine: selectedEngineName,
+          mode: attemptMode,
+          systemPrompt: attemptPrompts.systemPrompt,
+          sharedContextPrompt: attemptPrompts.sharedContextPrompt,
+          userPrompt,
+        });
+        modelsUsed.push(model);
+        completedAttempts += 1;
+        totalTokens += response.usage.promptTokens + response.usage.completionTokens;
+        assertWithinBudget(client.totalSpentUsd, effectiveCapUsd);
+        traceCollector.recordAttemptSpan(STAGE_PLAN, attempt, planAttemptStartedMs, Date.now(), 'ok', {
+          model,
+          mode: attemptMode,
+          tokens: response.usage.promptTokens + response.usage.completionTokens,
+        });
+      } catch (planError) {
+        traceCollector.recordAttemptSpan(STAGE_PLAN, attempt, planAttemptStartedMs, Date.now(), 'error', {
+          model,
+          mode: attemptMode,
+          error: isBudgetExceededError(planError) ? 'budget_cap' : 'error',
+        });
+        throw planError;
+      }
+
       lastSummary = response.parsed.summary;
       lastRiskFlags = response.parsed.riskFlags;
 
@@ -372,7 +605,9 @@ export async function runSyncLoop(options: {
 
       let semanticGates: GateResult[] = [];
       let filesToApply: Array<{ path: string; content: string }>;
+      const emitStartedMs = Date.now();
       if (response.parsed.plan) {
+        const validateStartedMs = Date.now();
         const groupsPath = join(options.config.targetRepoPath, GROUPS_CATALOG_PATH);
         const groupsTsContent = existsSync(groupsPath) ? readFileSync(groupsPath, UTF8_ENCODING) : '';
         const isNewEngine = !existingEngineInfo;
@@ -388,6 +623,14 @@ export async function runSyncLoop(options: {
           targetParams,
         });
         semanticGates = planValidation.gates;
+        traceCollector.recordAttemptSpan(
+          STAGE_VALIDATE_PLAN,
+          attempt,
+          validateStartedMs,
+          Date.now(),
+          planValidation.passed ? 'ok' : 'error',
+          { passed: planValidation.passed },
+        );
 
         if (!planValidation.passed) {
           lastGates = planValidation.gates;
@@ -469,15 +712,28 @@ export async function runSyncLoop(options: {
         ? patchCatalogFiles(options.config.targetRepoPath, selectedEngineName, response.parsed.catalog)
         : [];
       const allWrittenFiles = [...new Set([...writtenThisAttempt, ...catalogPatchedPaths])];
+      traceCollector.recordAttemptSpan(STAGE_EMIT, attempt, emitStartedMs, Date.now(), 'ok', {
+        filesCount: allWrittenFiles.length,
+      });
 
+      const verifyStartedMs = Date.now();
       const verification = verifyFn({
         targetRepoPath: options.config.targetRepoPath,
         openApiDir,
         spec: targetSpec,
       });
       lastGates = [...verification.gates, ...semanticGates];
+      traceCollector.recordAttemptSpan(
+        STAGE_VERIFY,
+        attempt,
+        verifyStartedMs,
+        Date.now(),
+        verification.passed ? 'ok' : 'error',
+        { passed: verification.passed },
+      );
 
       if (verification.passed) {
+        const handoffStartedMs = Date.now();
         let prUrl: string | undefined;
         if (!options.dryRun) {
           prUrl = await openPrFn({
@@ -493,6 +749,10 @@ export async function runSyncLoop(options: {
             writtenFiles: allWrittenFiles,
           });
         }
+        traceCollector.recordStageSpan(STAGE_HANDOFF, handoffStartedMs, Date.now(), 'ok', {
+          dryRun: Boolean(options.dryRun),
+          prUrl: prUrl ?? null,
+        });
 
         const successAudit: LoopRunAudit = {
           runId,
@@ -505,6 +765,9 @@ export async function runSyncLoop(options: {
           totalCostUsd: client.totalSpentUsd,
           gates: lastGates,
           ...(prUrl ? { prUrl } : {}),
+          pins: buildPins(),
+          trace: traceCollector.buildSpans('ok', { engine: selectedEngineName }),
+          failureCategories: [],
         };
         recordRunAudit(options.config, successAudit);
         return successAudit;
@@ -546,6 +809,9 @@ export async function runSyncLoop(options: {
       totalTokens,
       totalCostUsd: client.totalSpentUsd,
       gates: lastGates,
+      pins: buildPins(),
+      trace: traceCollector.buildSpans('error', { engine: selectedEngineName, status: 'aborted_gate_failure' }),
+      failureCategories: collectFailureCategories(lastGates),
     };
     recordRunAudit(options.config, failedAudit);
     return failedAudit;
@@ -580,6 +846,9 @@ export async function runSyncLoop(options: {
         totalCostUsd: client.totalSpentUsd,
         gates: lastGates,
         costAlert,
+        pins: buildPins(),
+        trace: traceCollector.buildSpans('error', { engine: selectedEngineName, status: 'aborted_budget_exceeded' }),
+        failureCategories: collectFailureCategories(lastGates, true),
       };
       recordRunAudit(options.config, budgetAudit);
       return budgetAudit;

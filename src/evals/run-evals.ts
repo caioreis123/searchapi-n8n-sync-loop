@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import ts from 'typescript';
@@ -43,10 +43,17 @@ const TEST_EXTENSION = '.test.mjs';
 const STATUS_VERIFIED_DRY_RUN = 'verified_dry_run';
 const PERCENT_MULTIPLIER = 100;
 const PERCENT_PRECISION = 0;
+const PASS_RATE_PRECISION = 1;
 const USD_PRECISION = 4;
 const JSON_INDENT_SPACES = 2;
 const LABEL_PASS = 'PASS';
 const LABEL_FAIL = 'FAIL';
+const OPENAPI_SUBDIR = 'openapi';
+const YAML_EXTENSION = '.yaml';
+const WILSON_Z_SCORE_95 = 1.96;
+const DEFAULT_EVAL_RUNS = 1;
+const HALF_DIVISOR = 2;
+const QUARTER_MULTIPLIER = 4;
 
 export interface EvalCaseResult {
   engine: string;
@@ -58,6 +65,26 @@ export interface EvalCaseResult {
   attempts: number;
   costUsd: number;
   durationMs: number;
+  runIndex?: number;
+}
+
+export function computeWilsonInterval(passes: number, total: number): { lower: number; upper: number } {
+  if (total <= 0) {
+    return { lower: 0, upper: 0 };
+  }
+  const clampedPasses = Math.max(0, Math.min(passes, total));
+  const proportion = clampedPasses / total;
+  const zSquared = WILSON_Z_SCORE_95 * WILSON_Z_SCORE_95;
+  const denominator = 1 + zSquared / total;
+  const center = (proportion + zSquared / (HALF_DIVISOR * total)) / denominator;
+  const margin =
+    (WILSON_Z_SCORE_95 *
+      Math.sqrt((proportion * (1 - proportion)) / total + zSquared / (QUARTER_MULTIPLIER * total * total))) /
+    denominator;
+  return {
+    lower: Math.max(0, center - margin),
+    upper: Math.min(1, center + margin),
+  };
 }
 
 export function findEngineGroupValue(groupsTsContent: string, engine: string): string | null {
@@ -208,7 +235,22 @@ export function stripEngineFromCatalog(worktreeDir: string, engine: string): voi
 
 const BATCH_DISCOUNT_MULTIPLIER = 0.5;
 
-export function renderScorecardMarkdown(results: EvalCaseResult[]): string {
+function hasRepeatedModelEnginePairs(results: EvalCaseResult[]): boolean {
+  const seenPairs = new Set<string>();
+  for (const entry of results) {
+    const pairKey = `${entry.model}::${entry.engine}`;
+    if (seenPairs.has(pairKey)) {
+      return true;
+    }
+    seenPairs.add(pairKey);
+  }
+  return false;
+}
+
+export function renderScorecardMarkdown(
+  results: EvalCaseResult[],
+  options: { runs?: number } = {},
+): string {
   const header = [
     '# Replay Eval Scorecard',
     '',
@@ -232,23 +274,43 @@ export function renderScorecardMarkdown(results: EvalCaseResult[]): string {
     modelGroups.set(entry.model, list);
   }
 
-  const summaryHeader = [
-    '',
-    '## Per-Model Summary',
-    '',
-    '| Model | Gates Passed | Group Match | Total Sync Cost | Avg / Engine | Est. Batch / Engine (50%) | Avg Duration (ms) |',
-    '|---|---|---|---:|---:|---:|---:|',
-  ];
+  const includeStdCost = (options.runs ?? DEFAULT_EVAL_RUNS) > DEFAULT_EVAL_RUNS || hasRepeatedModelEnginePairs(results);
+  const summaryHeader = includeStdCost
+    ? [
+        '',
+        '## Per-Model Summary',
+        '',
+        '| Model | Gates Passed | Group Match | Pass Rate (95% CI) | Total Sync Cost | Avg / Engine | Std Cost | Est. Batch / Engine (50%) | Avg Duration / Engine (ms) |',
+        '|---|---|---|---:|---:|---:|---:|---:|---:|',
+      ]
+    : [
+        '',
+        '## Per-Model Summary',
+        '',
+        '| Model | Gates Passed | Group Match | Pass Rate (95% CI) | Total Sync Cost | Avg / Engine | Est. Batch / Engine (50%) | Avg Duration / Engine (ms) |',
+        '|---|---|---|---:|---:|---:|---:|---:|',
+      ];
+
   const summaryRows = [...modelGroups.entries()].map(([model, entries]) => {
     const passedCount = entries.filter((item) => item.passedGates).length;
     const groupMatchCount = entries.filter((item) => item.groupMatch).length;
+    const passRate = entries.length > 0 ? passedCount / entries.length : 0;
+    const wilson = computeWilsonInterval(passedCount, entries.length);
+    const passRateLabel = `${(passRate * PERCENT_MULTIPLIER).toFixed(PASS_RATE_PRECISION)}% [${(wilson.lower * PERCENT_MULTIPLIER).toFixed(PASS_RATE_PRECISION)}%-${(wilson.upper * PERCENT_MULTIPLIER).toFixed(PASS_RATE_PRECISION)}%]`;
     const totalCost = entries.reduce((sum, item) => sum + item.costUsd, 0);
     const avgCost = entries.length > 0 ? totalCost / entries.length : 0;
+    const stdCost =
+      entries.length > 0
+        ? Math.sqrt(entries.reduce((sum, item) => sum + (item.costUsd - avgCost) ** HALF_DIVISOR, 0) / entries.length)
+        : 0;
     const avgBatchCost = avgCost * BATCH_DISCOUNT_MULTIPLIER;
     const avgDuration = entries.length > 0
       ? Math.round(entries.reduce((sum, item) => sum + item.durationMs, 0) / entries.length)
       : 0;
-    return `| \`${model}\` | ${passedCount}/${entries.length} | ${groupMatchCount}/${entries.length} | $${totalCost.toFixed(USD_PRECISION)} | $${avgCost.toFixed(USD_PRECISION)} | $${avgBatchCost.toFixed(USD_PRECISION)} | ${avgDuration} |`;
+    if (includeStdCost) {
+      return `| \`${model}\` | ${passedCount}/${entries.length} | ${groupMatchCount}/${entries.length} | ${passRateLabel} | $${totalCost.toFixed(USD_PRECISION)} | $${avgCost.toFixed(USD_PRECISION)} | $${stdCost.toFixed(USD_PRECISION)} | $${avgBatchCost.toFixed(USD_PRECISION)} | ${avgDuration} |`;
+    }
+    return `| \`${model}\` | ${passedCount}/${entries.length} | ${groupMatchCount}/${entries.length} | ${passRateLabel} | $${totalCost.toFixed(USD_PRECISION)} | $${avgCost.toFixed(USD_PRECISION)} | $${avgBatchCost.toFixed(USD_PRECISION)} | ${avgDuration} |`;
   });
 
   return [...header, ...rows, ...summaryHeader, ...summaryRows, ''].join('\n');
@@ -361,6 +423,16 @@ function cleanupEvalWorktree(targetRepoPath: string, prepared: PreparedEvalWorkt
   rmSync(prepared.isolatedAuditDir, { recursive: true, force: true });
 }
 
+function seedOfflineOpenApiCache(sourceCacheDir: string, isolatedCacheDir: string, engine: string): void {
+  const sourceYamlPath = join(sourceCacheDir, OPENAPI_SUBDIR, `${engine}${YAML_EXTENSION}`);
+  if (!existsSync(sourceYamlPath)) {
+    return;
+  }
+  const targetOpenApiDir = join(isolatedCacheDir, OPENAPI_SUBDIR);
+  mkdirSync(targetOpenApiDir, { recursive: true });
+  copyFileSync(sourceYamlPath, join(targetOpenApiDir, `${engine}${YAML_EXTENSION}`));
+}
+
 async function runBatchEvalsForModel(options: {
   config: LoopConfig;
   model: string;
@@ -368,6 +440,7 @@ async function runBatchEvalsForModel(options: {
   fetchImpl?: typeof fetch;
   verifyImpl?: typeof runVerificationGates;
   batchClient?: AnthropicBatchClient;
+  offline?: boolean;
 }): Promise<EvalCaseResult[]> {
   const modelResults: Array<EvalCaseResult | undefined> = new Array(options.fixtures.length).fill(undefined);
   const preparedCases: PreparedBatchCase[] = [];
@@ -379,10 +452,14 @@ async function runBatchEvalsForModel(options: {
 
     try {
       prepared = setupEvalWorktree(options.config.targetRepoPath, fixture);
+      if (options.offline) {
+        seedOfflineOpenApiCache(options.config.cacheDir, prepared.isolatedCacheDir, fixture.engine);
+      }
       const { specs, openApiDir } = await fetchOpenApiSpecs({
         cacheDir: prepared.isolatedCacheDir,
         engines: [fixture.engine],
         fetchImpl: options.fetchImpl,
+        offline: options.offline,
       });
       const spec = specs.find((item) => item.engine === fixture.engine);
       if (!spec) {
@@ -569,7 +646,21 @@ export async function runReplayEvals(options: {
   verifyImpl?: typeof runVerificationGates;
   batch?: boolean;
   batchClient?: AnthropicBatchClient;
+  runs?: number;
+  offline?: boolean;
+  minPassRate?: number;
 }): Promise<string> {
+  const totalRuns = options.runs ?? DEFAULT_EVAL_RUNS;
+  if (!Number.isInteger(totalRuns) || totalRuns < DEFAULT_EVAL_RUNS) {
+    throw new Error(`Invalid runs value "${String(options.runs)}": expected an integer >= 1.`);
+  }
+  if (
+    options.minPassRate !== undefined &&
+    (!Number.isFinite(options.minPassRate) || options.minPassRate < 0 || options.minPassRate > 1)
+  ) {
+    throw new Error(`Invalid minPassRate value "${String(options.minPassRate)}": expected a number between 0 and 1.`);
+  }
+
   const models = options.models ?? [options.config.primaryModel, options.config.escalationModel];
   const fixtures = options.fixtures ?? REPLAY_EVAL_FIXTURES;
   const outputDir = options.outputDir ?? join(process.cwd(), EVAL_OUTPUT_DIR_NAME);
@@ -577,79 +668,90 @@ export async function runReplayEvals(options: {
   const results: EvalCaseResult[] = [];
 
   for (const model of models) {
-    if (options.batch) {
-      const batchModelResults = await runBatchEvalsForModel({
-        config: options.config,
-        model,
-        fixtures,
-        fetchImpl: options.fetchImpl,
-        verifyImpl: options.verifyImpl,
-        batchClient: options.batchClient,
-      });
-      results.push(...batchModelResults);
-      continue;
-    }
-
-    for (const fixture of fixtures) {
-      const startedAt = Date.now();
-      let prepared: PreparedEvalWorktree | undefined;
-
-      try {
-        prepared = setupEvalWorktree(options.config.targetRepoPath, fixture);
-
-        const audit = await runSyncLoop({
-          config: {
-            ...options.config,
-            loopEnabled: true,
-            primaryModel: model,
-            escalationModel: model,
-            targetRepoPath: prepared.worktreeDir,
-            cacheDir: prepared.isolatedCacheDir,
-            auditLogDir: prepared.isolatedAuditDir,
-            costLedgerPath: join(prepared.isolatedAuditDir, COST_LEDGER_FILE_NAME),
-          },
-          targetEngine: fixture.engine,
-          dryRun: true,
+    for (let runIndex = 0; runIndex < totalRuns; runIndex += 1) {
+      if (options.batch) {
+        const batchModelResults = await runBatchEvalsForModel({
+          config: options.config,
+          model,
+          fixtures,
           fetchImpl: options.fetchImpl,
           verifyImpl: options.verifyImpl,
+          batchClient: options.batchClient,
+          offline: options.offline,
         });
-        const durationMs = Date.now() - startedAt;
+        for (const item of batchModelResults) {
+          results.push(totalRuns > DEFAULT_EVAL_RUNS ? { ...item, runIndex } : item);
+        }
+        continue;
+      }
 
-        const actualParams =
-          audit.status === STATUS_VERIFIED_DRY_RUN
-            ? extractQueryParamsFromEngineSource(readFileSync(prepared.expectedPath, UTF8_ENCODING))
-            : [];
-        const metrics = computeParamMetrics(prepared.expectedParams, actualParams);
-        const groupsPath = join(
-          prepared.worktreeDir,
-          NODES_DIR_NAME,
-          SEARCH_API_DIR_NAME,
-          SHARED_DIR_NAME,
-          GROUPS_FILE_NAME,
-        );
-        const actualGroupValue = existsSync(groupsPath)
-          ? findEngineGroupValue(readFileSync(groupsPath, UTF8_ENCODING), fixture.engine)
-          : null;
-        const groupMatch =
-          prepared.expectedGroupValue !== null &&
-          actualGroupValue === prepared.expectedGroupValue;
+      for (const fixture of fixtures) {
+        const startedAt = Date.now();
+        let prepared: PreparedEvalWorktree | undefined;
 
-        results.push({
-          engine: fixture.engine,
-          model,
-          passedGates: audit.status === STATUS_VERIFIED_DRY_RUN,
-          groupMatch,
-          paramRecall: metrics.recall,
-          paramPrecision: metrics.precision,
-          attempts: audit.attempts,
-          costUsd: audit.totalCostUsd,
-          durationMs,
-        });
-      } catch {
-        results.push(createFailedEvalResult(fixture.engine, model, startedAt));
-      } finally {
-        if (prepared) {
-          cleanupEvalWorktree(options.config.targetRepoPath, prepared);
+        try {
+          prepared = setupEvalWorktree(options.config.targetRepoPath, fixture);
+          if (options.offline) {
+            seedOfflineOpenApiCache(options.config.cacheDir, prepared.isolatedCacheDir, fixture.engine);
+          }
+
+          const audit = await runSyncLoop({
+            config: {
+              ...options.config,
+              loopEnabled: true,
+              primaryModel: model,
+              escalationModel: model,
+              targetRepoPath: prepared.worktreeDir,
+              cacheDir: prepared.isolatedCacheDir,
+              auditLogDir: prepared.isolatedAuditDir,
+              costLedgerPath: join(prepared.isolatedAuditDir, COST_LEDGER_FILE_NAME),
+            },
+            targetEngine: fixture.engine,
+            dryRun: true,
+            offline: options.offline,
+            fetchImpl: options.fetchImpl,
+            verifyImpl: options.verifyImpl,
+          });
+          const durationMs = Date.now() - startedAt;
+
+          const actualParams =
+            audit.status === STATUS_VERIFIED_DRY_RUN
+              ? extractQueryParamsFromEngineSource(readFileSync(prepared.expectedPath, UTF8_ENCODING))
+              : [];
+          const metrics = computeParamMetrics(prepared.expectedParams, actualParams);
+          const groupsPath = join(
+            prepared.worktreeDir,
+            NODES_DIR_NAME,
+            SEARCH_API_DIR_NAME,
+            SHARED_DIR_NAME,
+            GROUPS_FILE_NAME,
+          );
+          const actualGroupValue = existsSync(groupsPath)
+            ? findEngineGroupValue(readFileSync(groupsPath, UTF8_ENCODING), fixture.engine)
+            : null;
+          const groupMatch =
+            prepared.expectedGroupValue !== null &&
+            actualGroupValue === prepared.expectedGroupValue;
+
+          results.push({
+            engine: fixture.engine,
+            model,
+            passedGates: audit.status === STATUS_VERIFIED_DRY_RUN,
+            groupMatch,
+            paramRecall: metrics.recall,
+            paramPrecision: metrics.precision,
+            attempts: audit.attempts,
+            costUsd: audit.totalCostUsd,
+            durationMs,
+            ...(totalRuns > DEFAULT_EVAL_RUNS ? { runIndex } : {}),
+          });
+        } catch {
+          const failedResult = createFailedEvalResult(fixture.engine, model, startedAt);
+          results.push(totalRuns > DEFAULT_EVAL_RUNS ? { ...failedResult, runIndex } : failedResult);
+        } finally {
+          if (prepared) {
+            cleanupEvalWorktree(options.config.targetRepoPath, prepared);
+          }
         }
       }
     }
@@ -661,6 +763,26 @@ export async function runReplayEvals(options: {
     JSON.stringify(results, null, JSON_INDENT_SPACES),
     UTF8_ENCODING,
   );
-  writeFileSync(scorecardPath, renderScorecardMarkdown(results), UTF8_ENCODING);
+  writeFileSync(scorecardPath, renderScorecardMarkdown(results, { runs: totalRuns }), UTF8_ENCODING);
+
+  if (options.minPassRate !== undefined) {
+    const failingModels: string[] = [];
+    for (const model of models) {
+      const modelResults = results.filter((entry) => entry.model === model);
+      const passedCount = modelResults.filter((entry) => entry.passedGates).length;
+      const passRate = modelResults.length > 0 ? passedCount / modelResults.length : 0;
+      if (passRate < options.minPassRate) {
+        failingModels.push(
+          `${model} (${(passRate * PERCENT_MULTIPLIER).toFixed(PASS_RATE_PRECISION)}% < ${(options.minPassRate * PERCENT_MULTIPLIER).toFixed(PASS_RATE_PRECISION)}%)`,
+        );
+      }
+    }
+    if (failingModels.length > 0) {
+      throw new Error(
+        `Eval pass-rate gate failed: ${failingModels.join(', ')}. Scorecard saved at ${scorecardPath}.`,
+      );
+    }
+  }
+
   return scorecardPath;
 }
