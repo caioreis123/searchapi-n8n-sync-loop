@@ -18,6 +18,8 @@ test('loadConfig defaults loopEnabled to false and sets safe defaults', () => {
   assert.equal(config.costLedgerPath, resolve(process.cwd(), 'metrics/cost-ledger.jsonl'));
   assert.equal(config.anthropicApiKey, '');
   assert.equal(config.anthropicBaseUrl, 'https://api.anthropic.com');
+  assert.equal(config.searchApiKey, '');
+  assert.equal(loadConfig({ SEARCH_API_KEY: '  sa-key-123  ' }).searchApiKey, 'sa-key-123');
 });
 
 test('loadConfig supports LLM_PROVIDER=claude-cli with Claude defaults and rejects unknown providers', () => {

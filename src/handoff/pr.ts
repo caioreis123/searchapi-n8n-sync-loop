@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import type { EngineSpec } from '../openapi/parse.js';
+import type { LiveSmokeEvidence } from '../runner/live-smoke.js';
 import type { GateResult } from '../runner/verify.js';
 
 const GIT_COMMAND = 'git';
@@ -81,7 +82,7 @@ function runOrThrow(command: string, args: string[], cwd: string): string {
   return (result.stdout ?? '').trim();
 }
 
-function buildPrBody(options: {
+export function buildPrBody(options: {
   spec: EngineSpec;
   summary: string;
   riskFlags: string[];
@@ -89,6 +90,7 @@ function buildPrBody(options: {
   modelsUsed: string[];
   totalTokens: number;
   totalCostUsd: number;
+  liveSmokeEvidence?: LiveSmokeEvidence;
 }): string {
   const gateChecklist = options.gates
     .map((gate) => `- [${gate.passed ? 'x' : ' '}] \`${gate.name}\``)
@@ -98,7 +100,7 @@ function buildPrBody(options: {
       ? `### Risk Flags\n${options.riskFlags.map((flag) => `- ${flag}`).join('\n')}`
       : '### Risk Flags\n- None detected automatically.';
 
-  return [
+  const sections = [
     '## Summary',
     options.summary || `Sync \`${options.spec.engine}\` with SearchApi OpenAPI spec.`,
     `- OpenAPI Spec: ${options.spec.openApiUrl}`,
@@ -108,12 +110,36 @@ function buildPrBody(options: {
     gateChecklist,
     '',
     riskSection,
+  ];
+
+  if (options.liveSmokeEvidence) {
+    const evidence = options.liveSmokeEvidence;
+    const warningsLines =
+      evidence.staleSpecWarnings.length > 0
+        ? evidence.staleSpecWarnings.map((warning) => `  - ${warning}`)
+        : ['  - None'];
+    sections.push(
+      '',
+      '## Live API Smoke Evidence',
+      `- Engine: \`${evidence.engine}\``,
+      `- Status: HTTP ${evidence.httpStatus}${evidence.searchStatus ? ` (${evidence.searchStatus})` : ''}`,
+      `- \`search_metadata.id\`: \`${evidence.searchId ?? 'n/a'}\``,
+      `- \`total_time_taken\`: ${evidence.totalTimeTaken !== undefined ? `${evidence.totalTimeTaken}s` : 'n/a'}`,
+      `- \`sentParams\`: \`${JSON.stringify(evidence.sentParams)}\``,
+      '- `staleSpecWarnings`:',
+      ...warningsLines,
+    );
+  }
+
+  sections.push(
     '',
     '## Loop Cost & Telemetry',
     `- Models used: ${options.modelsUsed.join(' -> ')}`,
     `- Total tokens: ${options.totalTokens}`,
     `- Total cost: $${options.totalCostUsd.toFixed(USD_PRECISION)}`,
-  ].join('\n');
+  );
+
+  return sections.join('\n');
 }
 
 export async function openDraftPr(options: {
@@ -127,6 +153,7 @@ export async function openDraftPr(options: {
   totalTokens: number;
   totalCostUsd: number;
   writtenFiles: string[];
+  liveSmokeEvidence?: LiveSmokeEvidence;
 }): Promise<string> {
   if (!options.forkRepo) {
     throw new Error('FORK_REPO is required to open a Draft PR (never push directly to upstream).');

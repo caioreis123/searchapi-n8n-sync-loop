@@ -41,6 +41,7 @@ jobs:
         env:
           LOOP_ENABLED: ${{ vars.LOOP_ENABLED }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          SEARCH_API_KEY: ${{ secrets.SEARCH_API_KEY }}
           FORK_REPO: ${{ vars.FORK_REPO }}
           GH_TOKEN: ${{ secrets.FORK_PR_TOKEN }}
           TARGET_REPO_PATH: ${{ github.workspace }}/target-repo

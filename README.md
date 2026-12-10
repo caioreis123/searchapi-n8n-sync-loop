@@ -18,13 +18,13 @@ Most of the work—discovering engines, caching OpenAPI specs, sanitizing descri
                                                             │
   [6. Replay Evals]         [5. Draft PR Handoff] ◀── [4. Apply & Verify]
    5 real engines x          Target FORK_REPO only     Allowlisted paths +
-   2 models -> scorecard.md  + audit-logs/*.json       5 hard repo gates
+   2 models -> scorecard.md  + audit-logs/*.json       9 gates (3 plan + 5 repo + live-api-smoke)
 ```
 
 1. **Discovery & Sanitized Parsing (`src/openapi/`):** Scrapes public engine slugs from `https://www.searchapi.io/docs/google`, fetches `https://www.searchapi.io/openapi/<engine>.yaml` with `If-None-Match` ETag caching into `.cache/openapi/`, and strips untrusted instruction patterns from descriptions.
 2. **Zero-LLM Drift Detection (`src/detector/`):** Scans `nodes/SearchApi/engines/*.ts` for `routing.request.qs` keys and diffs against parsed OpenAPI specs to report `missingEngines` and `parameterDrift`.
 3. **LLM Adapter & Prompt Builder (`src/llm/`):** Selects `OpenRouterClient` (`LLM_PROVIDER=openrouter`, `/chat/completions` with temperature `0` and JSON response format) or `ClaudeCliClient` (`LLM_PROVIDER=claude-cli`, `claude -p --output-format json` with tools and MCP disabled), injecting 2 sibling engine reference files, catalog files (`index.ts`, `groups.ts`, `actions.ts`), and `test/bing-pagination.test.mjs`.
-4. **Least-Privilege Applier & Verification Gates (`src/generator/validate-plan.ts`, `src/runner/apply.ts`, `src/runner/verify.ts`):**
+4. **Least-Privilege Applier & Verification Gates (`src/generator/validate-plan.ts`, `src/runner/apply.ts`, `src/runner/verify.ts`, `src/runner/live-smoke.ts`):**
    - Before writing any files in `plan` mode, runs 3 deterministic semantic plan gates: `catalog-group` (prefix-to-group mapping and camelCase/collision/duplication checks), `omit-when-zero` (blocks `omitWhenZero: true` when `0` is valid), and `ux-quality` (rejects empty/snake_case/placeholder labels, missing `collectionDisplayName`, and single-bucket sprawl across distinct parameter families).
    - Path allowlist restricts writes strictly to:
      - `nodes/SearchApi/engines/<engine>.ts`
@@ -33,6 +33,7 @@ Most of the work—discovering engines, caching OpenAPI specs, sanitizing descri
      - `nodes/SearchApi/shared/actions.ts`
      - `test/<engine>.test.mjs`
    - Runs 5 repo verification gates: `check:enums --strict` (with an isolated `OPENAPI_DIR`), `npm run lint`, `npm run build`, `npm test`, and `openapi-parity`.
+   - Runs the 9th gate (`live-api-smoke`, `src/runner/live-smoke.ts`) after all 5 repo gates pass when `SEARCH_API_KEY` is configured: sends a controlled `GET https://www.searchapi.io/api/v1/search` request with `Authorization: Bearer <SEARCH_API_KEY>` (never exposed to `verify.ts` child-process `env`, URLs, logs, or PR bodies), verifies `HTTP 200` and `search_metadata.status === 'Success'`, flags stale OpenAPI YAML parameters (`HTTP 400/422` failure or missing `search_parameters` echo warnings), skips cleanly when `SEARCH_API_KEY` is unset or a required ID parameter (`data_id`, `place_id`, `asin`, `video_id`) lacks a deterministic sample, and appends a `## Live API Smoke Evidence` section to the Draft PR description.
 5. **Repair Loop & Draft PR Handoff (`src/runner/loop.ts`, `src/handoff/pr.ts`):** Retries up to `MAX_RETRIES` (default `2`), escalates to `OPENROUTER_ESCALATION_MODEL`, writes JSON telemetry to `audit-logs/run-<timestamp>.json`, and opens a Draft PR on `FORK_REPO` via `gh` (never upstream).
 6. **Replay Evals (`src/evals/`):** Strips existing engines in isolated git worktrees and replays generation across models (configurable via `--models` or `EVAL_MODELS`) to measure gate pass rate, `Group Match`, parameter recall/precision, attempts, cost, and latency.
 
@@ -73,6 +74,7 @@ npm install
 | `OPENROUTER_API_KEY` | `""` | Required for `run` and `eval` when `LLM_PROVIDER=openrouter`. |
 | `ANTHROPIC_API_KEY` | `""` | Required for `npm run eval -- --batch` via Anthropic Message Batches API. |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Base URL for Anthropic Batch API requests. |
+| `SEARCH_API_KEY` | `""` | Optional SearchApi API key for the 9th gate (`live-api-smoke`); never passed to `npm build` / `npm test` child-process `env` or logged. |
 | `OPENROUTER_PRIMARY_MODEL` | `openai/gpt-6-luna` (or `haiku` for `claude-cli`) | Initial model used on attempt 1. |
 | `OPENROUTER_ESCALATION_MODEL` | `anthropic/claude-sonnet-4.5` (or `sonnet` for `claude-cli`) | Model used on repair retries. |
 | `EVAL_MODELS` | `undefined` | Optional comma-separated model list fallback for `eval` when `--models` is omitted. |
@@ -143,8 +145,8 @@ Each fixture is stripped from a detached git worktree, regenerated in `--dry-run
 
 - **Reproducibility Pins (`LoopRunAudit.pins`):** Every run records `targetRepoSha` (`git rev-parse HEAD` or `'unknown'`), `specSha256` (SHA-256 of the cached OpenAPI YAML or parsed spec), `promptVersion` (`PROMPT_VERSION`), `modelId`, and `temperature` (`0`).
 - **Offline Replay (`--offline`):** Forces `fetchOpenApiSpecs` across `detect`, `run`, and `eval` to read strictly from `.cache/openapi/<engine>.yaml` with zero network requests, failing fast with a clear error on cache miss.
-- **3-Level Structured Tracing (`src/runner/trace.ts`, `npm run trace`):** Each run records `trace: TraceSpan[]` across `run` -> `stage` (`detect`, `plan`, `validate_plan`, `emit`, `verify`, `handoff`) -> `attempt` (`attempt-0`, `attempt-1`, ...). Inspect any audit log as an ASCII tree with `npm run trace -- audit-logs/<runId>.json`.
-- **Failure Taxonomy (`FailureCategory`):** Gate and budget failures are classified into `schema_parse`, `catalog_group`, `omit_when_zero`, `ux_quality`, `enum_strict`, `eslint`, `tsc_build`, `unit_test`, `openapi_parity`, `ast_safety`, `budget_cap`, or `unknown`, and persisted in both `audit-logs/<runId>.json` and `metrics/cost-ledger.jsonl`.
+- **3-Level Structured Tracing (`src/runner/trace.ts`, `npm run trace`):** Each run records `trace: TraceSpan[]` across `run` -> `stage` (`detect`, `plan`, `validate_plan`, `emit`, `verify`, `live_smoke`, `handoff`) -> `attempt` (`attempt-0`, `attempt-1`, ...). Inspect any audit log as an ASCII tree with `npm run trace -- audit-logs/<runId>.json`.
+- **Failure Taxonomy (`FailureCategory`):** Gate and budget failures are classified into `schema_parse`, `catalog_group`, `omit_when_zero`, `ux_quality`, `enum_strict`, `eslint`, `tsc_build`, `unit_test`, `openapi_parity`, `ast_safety`, `live_api_smoke`, `budget_cap`, or `unknown`, and persisted in both `audit-logs/<runId>.json` and `metrics/cost-ledger.jsonl`.
 
 ### Live Benchmark Results (`SearchApi/n8n-nodes-searchapi@9c6642e`, `LLM_PROVIDER=claude-cli`)
 

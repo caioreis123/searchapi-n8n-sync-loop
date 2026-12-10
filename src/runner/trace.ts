@@ -9,6 +9,7 @@ export type FailureCategory =
   | 'unit_test'
   | 'openapi_parity'
   | 'ast_safety'
+  | 'live_api_smoke'
   | 'budget_cap'
   | 'unknown';
 
@@ -48,6 +49,7 @@ const FAILURE_CATEGORY_SET = new Set<FailureCategory>([
   'unit_test',
   'openapi_parity',
   'ast_safety',
+  'live_api_smoke',
   'budget_cap',
   'unknown',
 ]);
@@ -90,6 +92,9 @@ export function classifyGateFailure(gateName: string, output = ''): FailureCateg
   }
   if (normalizedName.includes('ast-safety') || normalizedName === 'ast_safety') {
     return 'ast_safety';
+  }
+  if (normalizedName.includes('live-api-smoke') || normalizedName === 'live_api_smoke') {
+    return 'live_api_smoke';
   }
   if (normalizedName.includes('budget')) {
     return 'budget_cap';

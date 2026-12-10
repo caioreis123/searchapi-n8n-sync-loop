@@ -37,6 +37,7 @@ export interface LoopConfig {
   openRouterBaseUrl: string;
   anthropicApiKey: string;
   anthropicBaseUrl: string;
+  searchApiKey: string;
   primaryModel: string;
   escalationModel: string;
   maxCostUsd: number;
@@ -111,6 +112,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     openRouterBaseUrl: env.OPENROUTER_BASE_URL ?? DEFAULT_OPENROUTER_BASE_URL,
     anthropicApiKey: env.ANTHROPIC_API_KEY ?? '',
     anthropicBaseUrl: env.ANTHROPIC_BASE_URL ?? DEFAULT_ANTHROPIC_BASE_URL,
+    searchApiKey: env.SEARCH_API_KEY?.trim() ?? '',
     primaryModel: env.OPENROUTER_PRIMARY_MODEL || defaultPrimaryModel,
     escalationModel: env.OPENROUTER_ESCALATION_MODEL || defaultEscalationModel,
     maxCostUsd: parseMaxCostUsd(env.MAX_COST_USD),

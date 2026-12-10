@@ -50,6 +50,7 @@ import {
   type TraceSpan,
   type TraceSpanStatus,
 } from './trace.js';
+import { runLiveApiSmokeTest, type LiveSmokeEvidence } from './live-smoke.js';
 import { runVerificationGates, type GateResult } from './verify.js';
 import { listOpenLoopEngines, openDraftPr } from '../handoff/pr.js';
 
@@ -84,6 +85,7 @@ const STAGE_PLAN = 'plan';
 const STAGE_VALIDATE_PLAN = 'validate_plan';
 const STAGE_EMIT = 'emit';
 const STAGE_VERIFY = 'verify';
+const STAGE_LIVE_SMOKE = 'live_smoke';
 const STAGE_HANDOFF = 'handoff';
 const ATTEMPT_PREFIX = 'attempt-';
 
@@ -112,6 +114,7 @@ export interface LoopRunAudit {
   totalCostUsd: number;
   gates: GateResult[];
   prUrl?: string;
+  liveSmokeEvidence?: LiveSmokeEvidence;
   costAlert?: CostAlert;
   pins?: ReproducibilityPins;
   trace?: TraceSpan[];
@@ -333,7 +336,15 @@ interface StageTraceAccumulator {
 function createTraceCollector(runId: string, runStartedMs: number) {
   const runSpanId = `${runId}:run`;
   const runStartedAt = new Date(runStartedMs).toISOString();
-  const stageOrder = [STAGE_DETECT, STAGE_PLAN, STAGE_VALIDATE_PLAN, STAGE_EMIT, STAGE_VERIFY, STAGE_HANDOFF];
+  const stageOrder = [
+    STAGE_DETECT,
+    STAGE_PLAN,
+    STAGE_VALIDATE_PLAN,
+    STAGE_EMIT,
+    STAGE_VERIFY,
+    STAGE_LIVE_SMOKE,
+    STAGE_HANDOFF,
+  ];
   const stages = new Map<string, StageTraceAccumulator>();
 
   function ensureStage(stageName: string, startedMs: number): StageTraceAccumulator {
@@ -471,6 +482,7 @@ export async function runSyncLoop(options: {
   llmClient?: LlmClient;
   openRouterClient?: OpenRouterClient;
   verifyImpl?: typeof runVerificationGates;
+  liveSmokeImpl?: typeof runLiveApiSmokeTest;
   openPrImpl?: typeof openDraftPr;
   listOpenLoopEnginesImpl?: (forkRepo: string, cwd: string) => Set<string>;
   logError?: (line: string) => void;
@@ -631,6 +643,7 @@ export async function runSyncLoop(options: {
     options.openRouterClient ??
     createLlmClient(options.config, effectiveCapUsd, options.fetchImpl);
   const verifyFn = options.verifyImpl ?? runVerificationGates;
+  const liveSmokeFn = options.liveSmokeImpl ?? runLiveApiSmokeTest;
   const openPrFn = options.openPrImpl ?? openDraftPr;
 
   const initialSnapshot = captureSnapshot(options.config.targetRepoPath, getAllowedFilePaths(selectedEngineName));
@@ -862,6 +875,49 @@ export async function runSyncLoop(options: {
       );
 
       if (verification.passed) {
+        let liveSmokeEvidence: LiveSmokeEvidence | undefined;
+        if (options.config.searchApiKey) {
+          const liveSmokeStartedMs = Date.now();
+          const liveSmokeResult = await liveSmokeFn({
+            spec: targetSpec,
+            searchApiKey: options.config.searchApiKey,
+            fetchImpl: options.fetchImpl,
+          });
+          lastGates = [...lastGates, liveSmokeResult.gate];
+          liveSmokeEvidence = liveSmokeResult.evidence;
+          traceCollector.recordAttemptSpan(
+            STAGE_LIVE_SMOKE,
+            attempt,
+            liveSmokeStartedMs,
+            Date.now(),
+            liveSmokeResult.gate.passed ? 'ok' : 'error',
+            {
+              passed: liveSmokeResult.gate.passed,
+              skipped: Boolean(liveSmokeResult.skipped),
+              httpStatus: liveSmokeResult.evidence?.httpStatus ?? null,
+              warningsCount: liveSmokeResult.evidence?.staleSpecWarnings.length ?? 0,
+            },
+          );
+
+          if (!liveSmokeResult.gate.passed) {
+            applyRepairPromptUpdate({
+              attemptMode,
+              plan: response.parsed.plan,
+              filesToApply,
+              gateFailuresText: formatGateFailures([liveSmokeResult.gate]),
+              planUserPrompt: planPrompts?.userPrompt,
+              getV2Prompts,
+              setPlanUserPrompt: (nextPrompt) => {
+                currentPlanUserPrompt = nextPrompt;
+              },
+              setPatchUserPrompt: (nextPrompt) => {
+                currentPatchUserPrompt = nextPrompt;
+              },
+            });
+            continue;
+          }
+        }
+
         const handoffStartedMs = Date.now();
         let prUrl: string | undefined;
         if (!options.dryRun) {
@@ -876,6 +932,7 @@ export async function runSyncLoop(options: {
             totalTokens,
             totalCostUsd: client.totalSpentUsd,
             writtenFiles: allWrittenFiles,
+            ...(liveSmokeEvidence ? { liveSmokeEvidence } : {}),
           });
         }
         traceCollector.recordStageSpan(STAGE_HANDOFF, handoffStartedMs, Date.now(), 'ok', {
@@ -894,6 +951,7 @@ export async function runSyncLoop(options: {
           totalCostUsd: client.totalSpentUsd,
           gates: lastGates,
           ...(prUrl ? { prUrl } : {}),
+          ...(liveSmokeEvidence ? { liveSmokeEvidence } : {}),
           pins: buildPins(),
           trace: traceCollector.buildSpans('ok', { engine: selectedEngineName }),
           failureCategories: [],

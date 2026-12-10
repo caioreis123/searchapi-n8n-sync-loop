@@ -11,11 +11,13 @@ import { runSyncLoop } from '../src/runner/loop.js';
 import { renderAsciiTraceTree } from '../src/runner/trace.js';
 import { OpenRouterClient } from '../src/llm/openrouter.js';
 import {
+  buildPrBody,
   extractLoopEnginesFromBranches,
   extractOwnerRepoFromRemoteUrl,
   listOpenLoopEngines,
   openDraftPr,
 } from '../src/handoff/pr.js';
+import type { LiveSmokeEvidence } from '../src/runner/live-smoke.js';
 import { readCostLedgerEntries } from '../src/runner/cost-ledger.js';
 import type { EngineSpec } from '../src/openapi/parse.js';
 
@@ -1793,5 +1795,177 @@ test('runSyncLoop blocks unsafe generated code via AST safety gate before writin
     rmSync(repoDir, { recursive: true, force: true });
     rmSync(cacheDir, { recursive: true, force: true });
     rmSync(auditLogDir, { recursive: true, force: true });
+  }
+});
+
+test('runSyncLoop runs live-api-smoke gate when SEARCH_API_KEY is set, passes LiveSmokeEvidence to PR, and aborts on live smoke failure', async () => {
+  const repoDir = createFakeTargetRepo();
+  const cacheDir = mkdtempSync(join(tmpdir(), 'loop-live-smoke-cache-'));
+  const auditLogDir = mkdtempSync(join(tmpdir(), 'loop-live-smoke-audit-'));
+  const ledgerDir = mkdtempSync(join(tmpdir(), 'loop-live-smoke-ledger-'));
+  const costLedgerPath = join(ledgerDir, 'cost-ledger.jsonl');
+
+  try {
+    mkdirSync(join(cacheDir, 'openapi'), { recursive: true });
+    writeFileSync(
+      join(cacheDir, 'openapi', 'google_finance.yaml'),
+      'openapi: 3.0.0\ninfo:\n  title: Google Finance\npaths:\n  /search:\n    get:\n      parameters:\n        - name: q\n          in: query\n          required: true\n          schema:\n            type: string\n',
+    );
+
+    const config = loadConfig({
+      LOOP_ENABLED: 'true',
+      OPENROUTER_API_KEY: 'test-key',
+      SEARCH_API_KEY: 'live-search-key',
+      FORK_REPO: 'example/n8n-nodes-searchapi',
+      TARGET_REPO_PATH: repoDir,
+      CACHE_DIR: cacheDir,
+      AUDIT_LOG_DIR: auditLogDir,
+      COST_LEDGER_PATH: costLedgerPath,
+      MAX_RETRIES: '0',
+    });
+
+    const sampleEvidence: LiveSmokeEvidence = {
+      engine: 'google_finance',
+      httpStatus: 200,
+      searchId: 'search_live_1',
+      searchStatus: 'Success',
+      totalTimeTaken: 0.42,
+      sentParams: { engine: 'google_finance', q: 'coffee' },
+      echoedParams: { engine: 'google_finance', q: 'coffee' },
+      staleSpecWarnings: ['Sent parameter "gl=us" was not echoed in search_parameters.'],
+    };
+
+    let capturedPrEvidence: LiveSmokeEvidence | undefined;
+    let capturedPrGatesCount = 0;
+
+    const passAudit = await runSyncLoop({
+      config,
+      targetEngine: 'google_finance',
+      dryRun: false,
+      offline: true,
+      listOpenLoopEnginesImpl: () => new Set(),
+      llmClient: {
+        totalSpentUsd: 0.002,
+        generateFiles: async (request) => ({
+          rawText: '{}',
+          model: request.model,
+          usage: { promptTokens: 10, completionTokens: 10, cachedTokens: 0, costUsd: 0.002 },
+          parsed: {
+            summary: 'Add google_finance',
+            riskFlags: [],
+            files: [],
+            plan: createSampleGoogleFinancePlan('Add google_finance'),
+          },
+        }),
+      },
+      verifyImpl: () => ({
+        passed: true,
+        gates: [{ name: 'lint', passed: true, output: 'ok' }],
+        missingParams: [],
+      }),
+      liveSmokeImpl: async ({ searchApiKey }) => {
+        assert.equal(searchApiKey, 'live-search-key');
+        return {
+          gate: { name: 'live-api-smoke', passed: true, output: 'HTTP 200 (Success)' },
+          evidence: sampleEvidence,
+        };
+      },
+      openPrImpl: async (prOptions) => {
+        capturedPrEvidence = prOptions.liveSmokeEvidence;
+        capturedPrGatesCount = prOptions.gates.length;
+        return 'https://github.com/example/n8n-nodes-searchapi/pull/77';
+      },
+    });
+
+    assert.equal(passAudit.status, 'pr_opened');
+    assert.deepEqual(capturedPrEvidence, sampleEvidence);
+    assert.equal(capturedPrGatesCount, 5);
+    assert.equal(passAudit.gates.some((gate) => gate.name === 'live-api-smoke' && gate.passed), true);
+    assert.deepEqual(
+      passAudit.trace?.filter((span) => span.level === 'stage').map((span) => span.name),
+      ['detect', 'plan', 'validate_plan', 'emit', 'verify', 'live_smoke', 'handoff'],
+    );
+
+    const renderedBody = buildPrBody({
+      spec: {
+        engine: 'google_finance',
+        title: 'Google Finance',
+        docsUrl: 'https://www.searchapi.io/docs/google-finance',
+        openApiUrl: 'https://www.searchapi.io/openapi/google_finance.yaml',
+        params: [],
+      },
+      summary: 'Add google_finance',
+      riskFlags: [],
+      gates: passAudit.gates,
+      modelsUsed: passAudit.modelsUsed,
+      totalTokens: passAudit.totalTokens,
+      totalCostUsd: passAudit.totalCostUsd,
+      liveSmokeEvidence: capturedPrEvidence,
+    });
+    assert.match(renderedBody, /## Live API Smoke Evidence/);
+    assert.match(renderedBody, /google_finance/);
+    assert.match(renderedBody, /HTTP 200/);
+    assert.match(renderedBody, /search_live_1/);
+    assert.match(renderedBody, /0\.42s/);
+    assert.match(renderedBody, /"q":"coffee"/);
+    assert.match(renderedBody, /Sent parameter "gl=us" was not echoed/);
+
+    const failRepoDir = createFakeTargetRepo();
+    try {
+      let prOpenedOnFail = false;
+      const failAudit = await runSyncLoop({
+        config: {
+          ...config,
+          targetRepoPath: failRepoDir,
+        },
+        targetEngine: 'google_finance',
+        dryRun: false,
+        offline: true,
+        listOpenLoopEnginesImpl: () => new Set(),
+        llmClient: {
+          totalSpentUsd: 0.002,
+          generateFiles: async (request) => ({
+            rawText: '{}',
+            model: request.model,
+            usage: { promptTokens: 10, completionTokens: 10, cachedTokens: 0, costUsd: 0.002 },
+            parsed: {
+              summary: 'Add google_finance',
+              riskFlags: [],
+              files: [],
+              plan: createSampleGoogleFinancePlan('Add google_finance'),
+            },
+          }),
+        },
+        verifyImpl: () => ({
+          passed: true,
+          gates: [{ name: 'lint', passed: true, output: 'ok' }],
+          missingParams: [],
+        }),
+        liveSmokeImpl: async () => ({
+          gate: {
+            name: 'live-api-smoke',
+            passed: false,
+            output: 'Stale OpenAPI YAML or rejected parameter: Unknown param q',
+          },
+        }),
+        openPrImpl: async () => {
+          prOpenedOnFail = true;
+          return 'https://github.com/example/n8n-nodes-searchapi/pull/78';
+        },
+      });
+
+      assert.equal(prOpenedOnFail, false);
+      assert.equal(failAudit.status, 'aborted_gate_failure');
+      assert.deepEqual(failAudit.failureCategories, ['live_api_smoke']);
+      assert.equal(failAudit.gates.some((gate) => gate.name === 'live-api-smoke' && !gate.passed), true);
+      assert.equal(existsSync(join(failRepoDir, 'nodes', 'SearchApi', 'engines', 'google_finance.ts')), false);
+    } finally {
+      rmSync(failRepoDir, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(cacheDir, { recursive: true, force: true });
+    rmSync(auditLogDir, { recursive: true, force: true });
+    rmSync(ledgerDir, { recursive: true, force: true });
   }
 });

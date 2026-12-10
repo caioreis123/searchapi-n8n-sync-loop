@@ -104,15 +104,17 @@ test('runVerificationGates checks npm gates and OpenAPI parameter parity', () =>
   }
 });
 
-test('runVerificationGates strips OPENROUTER_API_KEY and GH_TOKEN and skips test when build fails', () => {
+test('runVerificationGates strips OPENROUTER_API_KEY, GH_TOKEN, and SEARCH_API_KEY and skips test when build fails', () => {
   const targetRepo = mkdtempSync(join(tmpdir(), 'verify-sec-'));
   const openApiDir = mkdtempSync(join(tmpdir(), 'verify-sec-openapi-'));
   const previousOpenRouterKey = process.env.OPENROUTER_API_KEY;
   const previousGhToken = process.env.GH_TOKEN;
+  const previousSearchApiKey = process.env.SEARCH_API_KEY;
 
   try {
     process.env.OPENROUTER_API_KEY = 'secret-openrouter-key';
     process.env.GH_TOKEN = 'secret-gh-token';
+    process.env.SEARCH_API_KEY = 'secret-search-api-key';
 
     mkdirSync(join(targetRepo, 'nodes', 'SearchApi', 'engines'), { recursive: true });
     writeFileSync(join(openApiDir, 'google_finance.yaml'), 'openapi: 3.0.0\n');
@@ -122,7 +124,7 @@ test('runVerificationGates strips OPENROUTER_API_KEY and GH_TOKEN and skips test
     );
     writeFileSync(
       join(targetRepo, 'check-env.mjs'),
-      `if (process.env.OPENROUTER_API_KEY || process.env.GH_TOKEN) { console.error('LEAKED_SECRET'); process.exit(1); }\nprocess.exit(0);\n`,
+      `if (process.env.OPENROUTER_API_KEY || process.env.GH_TOKEN || process.env.SEARCH_API_KEY) { console.error('LEAKED_SECRET'); process.exit(1); }\nprocess.exit(0);\n`,
     );
     writeFileSync(
       join(targetRepo, 'package.json'),
@@ -178,6 +180,11 @@ test('runVerificationGates strips OPENROUTER_API_KEY and GH_TOKEN and skips test
       delete process.env.GH_TOKEN;
     } else {
       process.env.GH_TOKEN = previousGhToken;
+    }
+    if (previousSearchApiKey === undefined) {
+      delete process.env.SEARCH_API_KEY;
+    } else {
+      process.env.SEARCH_API_KEY = previousSearchApiKey;
     }
     rmSync(targetRepo, { recursive: true, force: true });
     rmSync(openApiDir, { recursive: true, force: true });
