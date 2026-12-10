@@ -8,7 +8,7 @@ test('loadConfig defaults loopEnabled to false and sets safe defaults', () => {
   const config = loadConfig({});
   assert.equal(config.loopEnabled, false);
   assert.equal(config.llmProvider, 'openrouter');
-  assert.equal(config.primaryModel, 'anthropic/claude-haiku-4.5');
+  assert.equal(config.primaryModel, 'openai/gpt-6-luna');
   assert.equal(config.escalationModel, 'anthropic/claude-sonnet-4.5');
   assert.equal(config.maxCostUsd, 0.5);
   assert.equal(config.costSpikeMultiplier, 10);

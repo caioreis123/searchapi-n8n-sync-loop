@@ -166,7 +166,7 @@ test('runSyncLoop escalates model on gate failure, repairs in v3, falls back to 
     assert.equal(audit.status, 'aborted_gate_failure');
     assert.equal(audit.attempts, 3);
     assert.deepEqual(modelsRequested, [
-      'anthropic/claude-haiku-4.5',
+      'openai/gpt-6-luna',
       'anthropic/claude-sonnet-4.5',
       'anthropic/claude-sonnet-4.5',
     ]);
@@ -270,7 +270,7 @@ test('runSyncLoop repairs on retry with buildPlanRepairPrompt and opens Draft PR
 
       assert.equal(prAudit.status, 'pr_opened');
       assert.equal(prAudit.attempts, 2);
-      assert.deepEqual(prAudit.modelsUsed, ['anthropic/claude-haiku-4.5', 'anthropic/claude-sonnet-4.5']);
+      assert.deepEqual(prAudit.modelsUsed, ['openai/gpt-6-luna', 'anthropic/claude-sonnet-4.5']);
       assert.equal(prAudit.prUrl, 'https://github.com/example/n8n-nodes-searchapi/pull/42');
       assert.ok(capturedUserPrompts[1]?.includes('Plan Generated In Previous Attempt'));
       assert.ok(capturedUserPrompts[1]?.includes('lint failed'));
@@ -339,7 +339,7 @@ test('runSyncLoop records aborted_budget_exceeded audit and cleans working tree 
 
     assert.equal(audit.status, 'aborted_budget_exceeded');
     assert.equal(audit.attempts, 1);
-    assert.deepEqual(audit.modelsUsed, ['anthropic/claude-haiku-4.5']);
+    assert.deepEqual(audit.modelsUsed, ['openai/gpt-6-luna']);
     assert.equal(audit.costAlert?.reason, 'max_cost_cap');
     assert.equal(loggedAlerts.length, 1);
     assert.ok(loggedAlerts[0]?.startsWith('::error title=Cost Guard Alert::'));
@@ -1182,7 +1182,7 @@ test('runSyncLoop rejects invalid plan via semantic gates on attempt 0, repairs 
     assert.equal(audit.status, 'verified_dry_run');
     assert.equal(audit.attempts, 2);
     assert.equal(verifyCallCount, 1);
-    assert.deepEqual(modelsRequested, ['anthropic/claude-haiku-4.5', 'anthropic/claude-sonnet-4.5']);
+    assert.deepEqual(modelsRequested, ['openai/gpt-6-luna', 'anthropic/claude-sonnet-4.5']);
     assert.ok(capturedUserPrompts[1]?.includes('Plan Generated In Previous Attempt'));
     assert.ok(capturedUserPrompts[1]?.includes('[catalog-group]'));
     assert.ok(capturedUserPrompts[1]?.includes('[omit-when-zero]'));

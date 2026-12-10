@@ -6,14 +6,14 @@ An unattended, self-verifying AI loop that detects OpenAPI-to-n8n drift against 
 
 Most of the work—discovering engines, caching OpenAPI specs, sanitizing descriptions, and diffing parameters—needs zero LLM tokens (`npm run detect` costs `$0`). The LLM is invoked only when drift exists, scoped to a single engine per run:
 
-- **Primary tier (`anthropic/claude-haiku-4.5`):** Fast, low-cost first generation pass with prompt caching (`cache_control: { type: 'ephemeral' }`) on the system prompt.
+- **Primary tier (`openai/gpt-6-luna`):** Fast, ultra-low-cost first generation pass (`5/5` attempt-1 pass rate, `5/5` group match, `$0.0007`/engine, `12.0s`/engine in the 4-provider benchmark) with prompt caching (`cache_control: { type: 'ephemeral' }`) on the system prompt.
 - **Escalation tier (`anthropic/claude-sonnet-4.5`):** Triggered automatically only if a deterministic verification gate fails, receiving the exact gate failure output to repair the patch.
 
 ## 6-Stage Architecture
 
 ```text
   [1. Discover & Parse] ──▶ [2. Zero-LLM Drift] ──▶ [3. OpenRouter LLM]
-   searchapi.io/openapi      nodes/SearchApi/         Haiku 4.5 (attempt 1)
+   searchapi.io/openapi      nodes/SearchApi/         GPT-6 Luna (attempt 1)
    ETag cache + sanitize     engines/*.ts diff        Sonnet 4.5 (retries)
                                                             │
   [6. Replay Evals]         [5. Draft PR Handoff] ◀── [4. Apply & Verify]
@@ -73,7 +73,7 @@ npm install
 | `OPENROUTER_API_KEY` | `""` | Required for `run` and `eval` when `LLM_PROVIDER=openrouter`. |
 | `ANTHROPIC_API_KEY` | `""` | Required for `npm run eval -- --batch` via Anthropic Message Batches API. |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Base URL for Anthropic Batch API requests. |
-| `OPENROUTER_PRIMARY_MODEL` | `anthropic/claude-haiku-4.5` (or `haiku` for `claude-cli`) | Initial model used on attempt 1. |
+| `OPENROUTER_PRIMARY_MODEL` | `openai/gpt-6-luna` (or `haiku` for `claude-cli`) | Initial model used on attempt 1. |
 | `OPENROUTER_ESCALATION_MODEL` | `anthropic/claude-sonnet-4.5` (or `sonnet` for `claude-cli`) | Model used on repair retries. |
 | `EVAL_MODELS` | `undefined` | Optional comma-separated model list fallback for `eval` when `--models` is omitted. |
 | `MAX_COST_USD` | `0.50` | Per-run USD spend cap. |
@@ -121,7 +121,7 @@ npm run typecheck
 The loop applies six cost-control principles across local runs, evals, and CI:
 
 1. **Static Prefix Cache (`sharedContextPrompt`):** `buildGenerationPrompts` places the static instructions (`systemPrompt`) and the shared repository context (`nodes/SearchApi/engines/index.ts`, `nodes/SearchApi/shared/groups.ts`, `nodes/SearchApi/shared/actions.ts`, and `test/bing-pagination.test.mjs`, ~15k+ tokens—well above Anthropic's 1,024–4,096 token cache minimum) before the engine-specific `userPrompt`. `OpenRouterClient` and `AnthropicBatchClient` mark `sharedContextPrompt` with `cache_control: { type: 'ephemeral' }`, and `ClaudeCliClient` places it first in `stdin`, giving up to **90% input discount** on repair retries and across engines.
-2. **Model Tiering (`haiku` → `sonnet`):** Attempt 1 always runs on the primary model (`anthropic/claude-haiku-4.5` or `haiku`) and escalates to `anthropic/claude-sonnet-4.5` (or `sonnet`) only when a deterministic verification gate fails.
+2. **Model Tiering (`gpt-6-luna` → `sonnet`):** Attempt 1 always runs on the primary model (`openai/gpt-6-luna`, or `haiku` for `claude-cli`) and escalates to `anthropic/claude-sonnet-4.5` (or `sonnet`) only when a deterministic verification gate fails.
 3. **Subscription vs. API (`LLM_PROVIDER`):** Local development and evals run through `ClaudeCliClient` (`LLM_PROVIDER=claude-cli`) on your local Claude Code subscription with `$0` API spend, while CI uses `OpenRouterClient` (`LLM_PROVIDER=openrouter`).
 4. **Anthropic Batch API (`--batch`):** Running `ANTHROPIC_API_KEY=... npm run eval -- --batch` prepares each model's 5 eval worktrees up front and submits all 5 initial generation requests in a single `/v1/messages/batches` job. This stacks the **50% Batch API discount** with the **90% prompt cache read discount** before applying patches and running the 5 local verification gates per worktree.
 5. **10× Baseline Cost Spike Cap & Alerting (`src/runner/cost-guard.ts`, `src/runner/cost-ledger.ts`):** Before each run, `computeBaselineCostUsd` computes the median `totalCostUsd` across the last 20 qualifying runs (`pr_opened` or `verified_dry_run` with `totalCostUsd > 0`) in `metrics/cost-ledger.jsonl` (falling back to `audit-logs/*.json`, then `BASELINE_COST_USD`). After each run targeting an engine, `appendCostLedgerEntry` appends a summary entry to `metrics/cost-ledger.jsonl` and refreshes `metrics/COST-HISTORY.md`. `resolveEffectiveCostCap` caps the run at `min(MAX_COST_USD, COST_SPIKE_MULTIPLIER × baseline)` (`10×` by default) and checks spend immediately after every LLM response; on breach, it resets the target repo, logs a `::error title=Cost Guard Alert::` GitHub Actions annotation, posts a Slack/Discord JSON alert to `COST_ALERT_WEBHOOK_URL`, and writes `costAlert` into `audit-logs/<runId>.json` without opening a PR.
