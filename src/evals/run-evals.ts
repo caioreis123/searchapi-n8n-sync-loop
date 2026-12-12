@@ -585,6 +585,8 @@ async function runBatchEvalsForModel(options: {
           targetRepoPath: entry.prepared.worktreeDir,
           openApiDir: entry.openApiDir,
           spec: entry.spec,
+          sandboxTests: options.config.sandboxTests,
+          sandboxDockerImage: options.config.sandboxDockerImage,
         });
         const actualParams = verification.passed
           ? extractQueryParamsFromEngineSource(readFileSync(entry.prepared.expectedPath, UTF8_ENCODING))

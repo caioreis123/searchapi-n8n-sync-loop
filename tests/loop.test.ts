@@ -233,11 +233,15 @@ test('runSyncLoop repairs on retry with buildPlanRepairPrompt and opens Draft PR
       targetEngine: 'google_finance',
       dryRun: true,
       fetchImpl: fakeFetch,
-      verifyImpl: () => ({
-        passed: true,
-        gates: [{ name: 'lint', passed: true, output: 'ok' }],
-        missingParams: [],
-      }),
+      verifyImpl: (verifyOptions) => {
+        assert.equal(verifyOptions.sandboxTests, config.sandboxTests);
+        assert.equal(verifyOptions.sandboxDockerImage, config.sandboxDockerImage);
+        return {
+          passed: true,
+          gates: [{ name: 'lint', passed: true, output: 'ok' }],
+          missingParams: [],
+        };
+      },
       openPrImpl: async () => {
         throw new Error('openPrImpl must not run during dryRun');
       },
@@ -886,11 +890,15 @@ test('runSyncLoop applies compact output with deterministic catalog patching and
       targetEngine: 'google_finance',
       dryRun: false,
       fetchImpl: fakeFetch,
-      verifyImpl: () => ({
-        passed: true,
-        gates: [{ name: 'lint', passed: true, output: 'ok' }],
-        missingParams: [],
-      }),
+      verifyImpl: (verifyOptions) => {
+        assert.equal(verifyOptions.sandboxTests, config.sandboxTests);
+        assert.equal(verifyOptions.sandboxDockerImage, config.sandboxDockerImage);
+        return {
+          passed: true,
+          gates: [{ name: 'lint', passed: true, output: 'ok' }],
+          missingParams: [],
+        };
+      },
       openPrImpl: async (opts) => {
         prWrittenFiles = opts.writtenFiles;
         return 'https://github.com/example/n8n-nodes-searchapi/pull/77';
@@ -1063,11 +1071,15 @@ export const google_jobs = {
       targetEngine: 'google_jobs',
       dryRun: true,
       fetchImpl: fakeFetch,
-      verifyImpl: () => ({
-        passed: true,
-        gates: [{ name: 'lint', passed: true, output: 'ok' }],
-        missingParams: [],
-      }),
+      verifyImpl: (verifyOptions) => {
+        assert.equal(verifyOptions.sandboxTests, config.sandboxTests);
+        assert.equal(verifyOptions.sandboxDockerImage, config.sandboxDockerImage);
+        return {
+          passed: true,
+          gates: [{ name: 'lint', passed: true, output: 'ok' }],
+          missingParams: [],
+        };
+      },
     });
 
     assert.equal(audit.status, 'verified_dry_run');
@@ -1132,11 +1144,15 @@ test('runSyncLoop gracefully handles a mock llmClient returning files directly w
           },
         }),
       },
-      verifyImpl: () => ({
-        passed: true,
-        gates: [{ name: 'lint', passed: true, output: 'ok' }],
-        missingParams: [],
-      }),
+      verifyImpl: (verifyOptions) => {
+        assert.equal(verifyOptions.sandboxTests, config.sandboxTests);
+        assert.equal(verifyOptions.sandboxDockerImage, config.sandboxDockerImage);
+        return {
+          passed: true,
+          gates: [{ name: 'lint', passed: true, output: 'ok' }],
+          missingParams: [],
+        };
+      },
     });
 
     assert.equal(audit.status, 'verified_dry_run');
@@ -1766,11 +1782,15 @@ test('runSyncLoop deduplicates open PRs: skips --engine with skipped_duplicate_p
           };
         },
       },
-      verifyImpl: () => ({
-        passed: true,
-        gates: [{ name: 'lint', passed: true, output: 'ok' }],
-        missingParams: [],
-      }),
+      verifyImpl: (verifyOptions) => {
+        assert.equal(verifyOptions.sandboxTests, config.sandboxTests);
+        assert.equal(verifyOptions.sandboxDockerImage, config.sandboxDockerImage);
+        return {
+          passed: true,
+          gates: [{ name: 'lint', passed: true, output: 'ok' }],
+          missingParams: [],
+        };
+      },
       openPrImpl: async () => 'https://github.com/example/n8n-nodes-searchapi/pull/2',
     });
 
@@ -1936,11 +1956,15 @@ test('runSyncLoop runs live-api-smoke gate when SEARCH_API_KEY is set, passes Li
           },
         }),
       },
-      verifyImpl: () => ({
-        passed: true,
-        gates: [{ name: 'lint', passed: true, output: 'ok' }],
-        missingParams: [],
-      }),
+      verifyImpl: (verifyOptions) => {
+        assert.equal(verifyOptions.sandboxTests, config.sandboxTests);
+        assert.equal(verifyOptions.sandboxDockerImage, config.sandboxDockerImage);
+        return {
+          passed: true,
+          gates: [{ name: 'lint', passed: true, output: 'ok' }],
+          missingParams: [],
+        };
+      },
       liveSmokeImpl: async ({ searchApiKey }) => {
         assert.equal(searchApiKey, 'live-search-key');
         return {

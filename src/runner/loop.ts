@@ -787,6 +787,8 @@ export async function runSyncLoop(options: {
         targetRepoPath: options.config.targetRepoPath,
         openApiDir,
         spec: targetSpec,
+        sandboxTests: options.config.sandboxTests,
+        sandboxDockerImage: options.config.sandboxDockerImage,
       });
       lastGates = [...verification.gates, ...semanticGates];
       traceCollector.recordAttemptSpan(

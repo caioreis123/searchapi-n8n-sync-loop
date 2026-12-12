@@ -20,6 +20,17 @@ test('loadConfig defaults loopEnabled to false and sets safe defaults', () => {
   assert.equal(config.anthropicBaseUrl, 'https://api.anthropic.com');
   assert.equal(config.searchApiKey, '');
   assert.equal(loadConfig({ SEARCH_API_KEY: '  sa-key-123  ' }).searchApiKey, 'sa-key-123');
+  assert.equal(config.sandboxTests, false);
+  assert.equal(config.sandboxDockerImage, 'node:22-slim');
+
+  const sandboxConfig = loadConfig({
+    SANDBOX_TESTS: 'true',
+    SANDBOX_DOCKER_IMAGE: ' node:22-alpine ',
+  });
+  assert.equal(sandboxConfig.sandboxTests, true);
+  assert.equal(sandboxConfig.sandboxDockerImage, 'node:22-alpine');
+  assert.equal(loadConfig({ SANDBOX_TESTS: 'false', SANDBOX_DOCKER_IMAGE: '   ' }).sandboxTests, false);
+  assert.equal(loadConfig({ SANDBOX_DOCKER_IMAGE: '   ' }).sandboxDockerImage, 'node:22-slim');
 });
 
 test('loadConfig supports LLM_PROVIDER=claude-cli with Claude defaults and rejects unknown providers', () => {

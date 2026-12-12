@@ -45,6 +45,7 @@ jobs:
           FORK_REPO: ${{ vars.FORK_REPO }}
           GH_TOKEN: ${{ secrets.FORK_PR_TOKEN }}
           TARGET_REPO_PATH: ${{ github.workspace }}/target-repo
+          SANDBOX_TESTS: 'true'
           MAX_COST_USD: '0.50'
           COST_SPIKE_MULTIPLIER: '100'
           COST_ALERT_WEBHOOK_URL: ${{ secrets.COST_ALERT_WEBHOOK_URL }}
