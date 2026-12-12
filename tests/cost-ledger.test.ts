@@ -249,3 +249,30 @@ test('appendCostLedgerEntry and readCostLedgerEntries preserve failureCategories
     rmSync(tempRoot, { recursive: true, force: true });
   }
 });
+
+test('appendCostLedgerEntry and readCostLedgerEntries preserve reproducibility pins', () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'cost-ledger-pins-'));
+  try {
+    const ledgerPath = join(tempRoot, 'cost-ledger.jsonl');
+    const pins = {
+      targetRepoSha: '9c6642e',
+      specSha256: 'abc123def456',
+      promptVersion: 'v3-plan-1',
+      modelId: 'openai/gpt-6-luna',
+      temperature: 0,
+    };
+    const saved = appendCostLedgerEntry(
+      ledgerPath,
+      buildSampleAudit({
+        runId: 'run-pins',
+        pins,
+      }),
+    );
+    assert.deepEqual(saved.pins, pins);
+    const loaded = readCostLedgerEntries(ledgerPath);
+    assert.equal(loaded.length, 1);
+    assert.deepEqual(loaded[0]?.pins, pins);
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});

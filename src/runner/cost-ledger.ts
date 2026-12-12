@@ -1,6 +1,6 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type { LoopRunAudit } from './loop.js';
+import type { LoopRunAudit, ReproducibilityPins } from './loop.js';
 import { isFailureCategory, type FailureCategory } from './trace.js';
 
 const UTF8_ENCODING = 'utf8';
@@ -42,6 +42,31 @@ export interface CostLedgerEntry {
   prUrl?: string;
   alertReason?: 'cost_spike_10x' | 'max_cost_cap';
   failureCategories?: FailureCategory[];
+  pins?: ReproducibilityPins;
+}
+
+function parsePins(rawPins: unknown): ReproducibilityPins | undefined {
+  if (!rawPins || typeof rawPins !== 'object' || Array.isArray(rawPins)) {
+    return undefined;
+  }
+  const record = rawPins as Record<string, unknown>;
+  if (
+    typeof record.targetRepoSha !== 'string' ||
+    typeof record.specSha256 !== 'string' ||
+    typeof record.promptVersion !== 'string' ||
+    typeof record.modelId !== 'string' ||
+    typeof record.temperature !== 'number' ||
+    !Number.isFinite(record.temperature)
+  ) {
+    return undefined;
+  }
+  return {
+    targetRepoSha: record.targetRepoSha,
+    specSha256: record.specSha256,
+    promptVersion: record.promptVersion,
+    modelId: record.modelId,
+    temperature: record.temperature,
+  };
 }
 
 export function computeMedian(values: number[]): number {
@@ -97,6 +122,7 @@ function parseLedgerLine(rawLine: string): CostLedgerEntry | null {
     const failureCategories = Array.isArray(parsed.failureCategories)
       ? parsed.failureCategories.filter((item): item is FailureCategory => isFailureCategory(item))
       : undefined;
+    const pins = parsePins(parsed.pins);
 
     return {
       runId: parsed.runId,
@@ -110,6 +136,7 @@ function parseLedgerLine(rawLine: string): CostLedgerEntry | null {
       ...(prUrl ? { prUrl } : {}),
       ...(alertReason ? { alertReason } : {}),
       ...(failureCategories !== undefined ? { failureCategories } : {}),
+      ...(pins ? { pins } : {}),
     };
   } catch {
     return null;
@@ -150,6 +177,7 @@ export function appendCostLedgerEntry(ledgerPath: string, audit: LoopRunAudit): 
     ...(audit.prUrl ? { prUrl: audit.prUrl } : {}),
     ...(audit.costAlert ? { alertReason: audit.costAlert.reason } : {}),
     ...(audit.failureCategories !== undefined ? { failureCategories: [...audit.failureCategories] } : {}),
+    ...(audit.pins ? { pins: { ...audit.pins } } : {}),
   };
 
   mkdirSync(dirname(ledgerPath), { recursive: true });
