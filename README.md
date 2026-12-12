@@ -109,7 +109,7 @@ From this small JSON payload (~300–600 output tokens, `~$0.0007` on `openai/gp
 | **Fork-Only PRs** | `FORK_REPO` | `""` | Refuses to open a PR if `FORK_REPO` is unset; never targets upstream directly. |
 | **PR Deduplication** | `FORK_REPO` | Enabled when `!dryRun && FORK_REPO` | Queries `gh pr list --repo <FORK_REPO> --state open --json headRefName` before calling any LLM (`loop/sync-<engine>-<timestamp>`). Returns `skipped_duplicate_pr` at `$0` cost for `--engine` or skips open-PR engines in auto mode; fails loudly if `gh` errors. |
 | **AST Safety Gate** | — | Always on | Parses generated/patched `.ts`/`.js`/`.mjs`/`.cjs` files via the TypeScript AST (`src/runner/ast-safety.ts`) before writing files or running `npm test`, blocking forbidden imports/dynamic `import()`/`require()` (`child_process`, `fs`, `net`, `http`, `https`, `dgram`, `vm`, `worker_threads`, `os`, `cluster`, `dns`, `tls`), non-literal `require()`/`import()`, `eval()`, `Function()`, `new Function()`, `fetch()`, `process.env`, `process.exit`, and `globalThis.process`. |
-| **Docker Test Sandbox** | `SANDBOX_TESTS`, `SANDBOX_DOCKER_IMAGE` | `false` locally (`'true'` in CI), `node:22-slim` | Runs the `test` gate (`node --test`) inside an ephemeral `--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=64 --memory=512m` container with `/repo:ro` and sanitized host env (`$0` extra cost), failing closed if Docker fails or is unavailable. `live-api-smoke` stays outside the container since it requires network access to `searchapi.io` and executes no generated code. |
+| **Docker Test Sandbox** | `SANDBOX_TESTS`, `SANDBOX_DOCKER_IMAGE` | `true` (opt out with `'false'`), `node:22-slim` | Runs the `test` gate (`node --test`) inside an ephemeral `--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=64 --memory=512m` container with `/repo:ro` and sanitized host env (`$0` extra cost), failing closed if Docker fails or is unavailable. `live-api-smoke` stays outside the container since it requires network access to `searchapi.io` and executes no generated code. |
 
 ## Subscription vs. API (`LLM_PROVIDER`)
 
@@ -145,7 +145,7 @@ npm install
 | `COST_LEDGER_PATH` | `<cwd>/metrics/cost-ledger.jsonl` | Path to the persistent JSONL cost ledger (`COST-HISTORY.md` is updated alongside `cost-ledger.jsonl`). |
 | `COST_ALERT_WEBHOOK_URL` | `""` | Optional Slack or Discord incoming webhook URL for cost-guard breach alerts. |
 | `MAX_RETRIES` | `2` | Repair attempts after initial gate failure. |
-| `SANDBOX_TESTS` | `false` (`'true'` in CI) | When `'true'`, runs the `test` gate (`node --test`) inside a hardened `--network=none --read-only` Docker container (`$0` extra cost; fails closed; `live-api-smoke` runs outside the container). |
+| `SANDBOX_TESTS` | `true` | Enabled by default locally and in CI (set `'false'` to opt out). Runs the `test` gate (`node --test`) inside a hardened `--network=none --read-only` Docker container (`$0` extra cost; fails closed; `live-api-smoke` runs outside the container). |
 | `SANDBOX_DOCKER_IMAGE` | `node:22-slim` | Docker image used for the `test` gate when `SANDBOX_TESTS=true`. |
 | `TARGET_REPO_PATH` | `/Users/caio.reis/caito/n8n-nodes-searchapi` | Local checkout of the target fork. |
 | `FORK_REPO` | `""` | GitHub `owner/repo` fork for Draft PR creation. |

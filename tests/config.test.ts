@@ -20,7 +20,7 @@ test('loadConfig defaults loopEnabled to false and sets safe defaults', () => {
   assert.equal(config.anthropicBaseUrl, 'https://api.anthropic.com');
   assert.equal(config.searchApiKey, '');
   assert.equal(loadConfig({ SEARCH_API_KEY: '  sa-key-123  ' }).searchApiKey, 'sa-key-123');
-  assert.equal(config.sandboxTests, false);
+  assert.equal(config.sandboxTests, true);
   assert.equal(config.sandboxDockerImage, 'node:22-slim');
 
   const sandboxConfig = loadConfig({

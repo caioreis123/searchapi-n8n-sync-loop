@@ -20,7 +20,7 @@ export const DEFAULT_COST_LEDGER_PATH = resolve(process.cwd(), 'metrics/cost-led
 export const DEFAULT_SANDBOX_DOCKER_IMAGE = 'node:22-slim';
 
 const LOOP_ENABLED_VALUE = 'true';
-const SANDBOX_TESTS_ENABLED_VALUE = 'true';
+const SANDBOX_TESTS_DISABLED_VALUE = 'false';
 const USD_PRECISION = 4;
 
 export class BudgetExceededError extends Error {
@@ -129,7 +129,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     cacheDir: env.CACHE_DIR ?? DEFAULT_CACHE_DIR,
     auditLogDir: env.AUDIT_LOG_DIR ?? DEFAULT_AUDIT_LOG_DIR,
     costLedgerPath: env.COST_LEDGER_PATH?.trim() || DEFAULT_COST_LEDGER_PATH,
-    sandboxTests: env.SANDBOX_TESTS === SANDBOX_TESTS_ENABLED_VALUE,
+    sandboxTests: env.SANDBOX_TESTS?.trim() !== SANDBOX_TESTS_DISABLED_VALUE,
     sandboxDockerImage: env.SANDBOX_DOCKER_IMAGE?.trim() || DEFAULT_SANDBOX_DOCKER_IMAGE,
   };
 }
