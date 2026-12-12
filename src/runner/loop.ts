@@ -16,13 +16,11 @@ import { OpenRouterClient } from '../llm/openrouter.js';
 import { ClaudeCliClient } from '../llm/claude-cli.js';
 import type { LlmClient, LlmGenerationMode } from '../llm/types.js';
 import {
-  buildGenerationPrompts,
   buildPlanPrompts,
   buildPlanRepairPrompt,
   buildRepairPrompt,
   PROMPT_VERSION,
   type ExistingCollectionSummary,
-  type GenerationPrompts,
 } from '../llm/prompt.js';
 import { resolveGeneratedFiles } from '../llm/schema.js';
 import { emitEngineFile } from '../generator/emit-engine.js';
@@ -62,14 +60,11 @@ const UTF8_ENCODING = 'utf8';
 const ENGINES_DIR_PREFIX = 'nodes/SearchApi/engines';
 const TYPESCRIPT_EXTENSION = '.ts';
 const YAML_EXTENSION = '.yaml';
-const ENGINES_INDEX_PATH = `${ENGINES_DIR_PREFIX}/index.ts`;
 const GROUPS_CATALOG_PATH = 'nodes/SearchApi/shared/groups.ts';
 const ACTIONS_CATALOG_PATH = 'nodes/SearchApi/shared/actions.ts';
-const TEST_EXAMPLE_PATH = 'test/bing-pagination.test.mjs';
 const TEST_DIR_NAME = 'test';
 const TEST_EXTENSION = '.test.mjs';
 const MODE_PLAN: LlmGenerationMode = 'plan';
-const MODE_PATCH: LlmGenerationMode = 'patch';
 const BUDGET_CAP_ERROR_PREFIX = 'Budget cap exceeded';
 const COST_LEDGER_FILENAME = 'cost-ledger.jsonl';
 const OPENAPI_SUBDIR = 'openapi';
@@ -134,33 +129,6 @@ function recordRunAudit(config: LoopConfig, audit: LoopRunAudit): void {
       writeCostHistoryMarkdown(config.costLedgerPath);
     }
   }
-}
-
-function selectCurrentEngineFiles(
-  selectedEngineName: string,
-  repoEngines: Map<string, RepoEngineInfo>,
-  targetRepoPath: string,
-): Array<{ path: string; content: string }> {
-  const existingEngine = repoEngines.get(selectedEngineName);
-  if (!existingEngine) {
-    return [];
-  }
-
-  const currentFiles: Array<{ path: string; content: string }> = [
-    {
-      path: existingEngine.filePath,
-      content: readFileSync(join(targetRepoPath, existingEngine.filePath), UTF8_ENCODING),
-    },
-  ];
-  const engineTestRelativePath = `${TEST_DIR_NAME}/${selectedEngineName}${TEST_EXTENSION}`;
-  const engineTestAbsolutePath = join(targetRepoPath, engineTestRelativePath);
-  if (existsSync(engineTestAbsolutePath)) {
-    currentFiles.push({
-      path: engineTestRelativePath,
-      content: readFileSync(engineTestAbsolutePath, UTF8_ENCODING),
-    });
-  }
-  return currentFiles;
 }
 
 function selectSiblingFiles(
@@ -229,31 +197,13 @@ function createLlmClient(config: LoopConfig, effectiveCapUsd: number, fetchImpl?
   });
 }
 
-export function buildEnginePromptsForRepo(options: {
-  targetRepoPath: string;
-  spec: EngineSpec;
-  repoEngines: Map<string, RepoEngineInfo>;
-}): GenerationPrompts {
-  const currentFiles = selectCurrentEngineFiles(options.spec.engine, options.repoEngines, options.targetRepoPath);
-  const siblingFiles = selectSiblingFiles(options.spec.engine, options.repoEngines, options.targetRepoPath);
-  return buildGenerationPrompts({
-    spec: options.spec,
-    currentFiles,
-    siblingFiles,
-    indexTs: readFileSync(join(options.targetRepoPath, ENGINES_INDEX_PATH), UTF8_ENCODING),
-    groupsTs: readFileSync(join(options.targetRepoPath, GROUPS_CATALOG_PATH), UTF8_ENCODING),
-    actionsTs: readFileSync(join(options.targetRepoPath, ACTIONS_CATALOG_PATH), UTF8_ENCODING),
-    testExample: readFileSync(join(options.targetRepoPath, TEST_EXAMPLE_PATH), UTF8_ENCODING),
-  });
-}
-
 export function buildPlanPromptsForRepo(options: {
   targetRepoPath: string;
   spec: EngineSpec;
   repoEngines: Map<string, RepoEngineInfo>;
   missingParams?: string[];
   existingCollections?: ExistingCollectionSummary[];
-}): GenerationPrompts {
+}): ReturnType<typeof buildPlanPrompts> {
   const isDriftUpdate = Array.isArray(options.missingParams) && options.missingParams.length > 0;
   const siblingFiles = isDriftUpdate
     ? []
@@ -443,34 +393,16 @@ function createTraceCollector(runId: string, runStartedMs: number) {
   return { recordStageSpan, recordAttemptSpan, buildSpans };
 }
 
-function applyRepairPromptUpdate(options: {
-  attemptMode: LlmGenerationMode;
+function buildNextPlanUserPrompt(options: {
+  basePlanUserPrompt: string;
   plan?: Parameters<typeof buildPlanRepairPrompt>[1];
   filesToApply: Array<{ path: string; content: string }>;
   gateFailuresText: string;
-  planUserPrompt?: string;
-  getV2Prompts: () => GenerationPrompts;
-  setPlanUserPrompt: (prompt: string) => void;
-  setPatchUserPrompt: (prompt: string) => void;
-}): void {
-  if (options.attemptMode === MODE_PLAN) {
-    if (options.plan && options.planUserPrompt !== undefined) {
-      options.setPlanUserPrompt(
-        buildPlanRepairPrompt(options.planUserPrompt, options.plan, options.gateFailuresText),
-      );
-      return;
-    }
-    if (options.planUserPrompt !== undefined) {
-      options.setPlanUserPrompt(
-        buildRepairPrompt(options.planUserPrompt, options.filesToApply, options.gateFailuresText),
-      );
-      return;
-    }
+}): string {
+  if (options.plan) {
+    return buildPlanRepairPrompt(options.basePlanUserPrompt, options.plan, options.gateFailuresText);
   }
-  const v2Prompts = options.getV2Prompts();
-  options.setPatchUserPrompt(
-    buildRepairPrompt(v2Prompts.userPrompt, options.filesToApply, options.gateFailuresText),
-  );
+  return buildRepairPrompt(options.basePlanUserPrompt, options.filesToApply, options.gateFailuresText);
 }
 
 export async function runSyncLoop(options: {
@@ -602,30 +534,44 @@ export async function runSyncLoop(options: {
   if (existingEngineInfo) {
     existingEngineSource = readFileSync(join(options.config.targetRepoPath, existingEngineInfo.filePath), UTF8_ENCODING);
     astPatchEligibility = inspectExistingEngineForPatch(existingEngineSource);
+    if (!astPatchEligibility.eligible) {
+      throw new Error(
+        `Existing engine "${selectedEngineName}" is not eligible for AST patching: ${astPatchEligibility.reason ?? 'unsupported structure'}.`,
+      );
+    }
+    if (missingParams.length === 0) {
+      const noDriftAudit: LoopRunAudit = {
+        runId,
+        timestamp,
+        targetEngine: null,
+        status: 'no_drift',
+        attempts: 0,
+        modelsUsed: [],
+        totalTokens: 0,
+        totalCostUsd: 0,
+        gates: [],
+        pins: {
+          targetRepoSha,
+          specSha256,
+          promptVersion: PROMPT_VERSION,
+          modelId: options.config.primaryModel,
+          temperature: DETERMINISTIC_TEMPERATURE,
+        },
+        trace: traceCollector.buildSpans('ok', { status: 'no_drift' }),
+        failureCategories: [],
+      };
+      recordRunAudit(options.config, noDriftAudit);
+      return noDriftAudit;
+    }
   }
 
-  const canUseV3 = !existingEngineInfo || (Boolean(astPatchEligibility?.eligible) && missingParams.length > 0);
-  const planPrompts = canUseV3
-    ? buildPlanPromptsForRepo({
-        targetRepoPath: options.config.targetRepoPath,
-        spec: targetSpec,
-        repoEngines,
-        missingParams: existingEngineInfo ? missingParams : undefined,
-        existingCollections: existingEngineInfo ? astPatchEligibility?.existingCollections : undefined,
-      })
-    : undefined;
-
-  let cachedV2Prompts: GenerationPrompts | undefined;
-  const getV2Prompts = (): GenerationPrompts => {
-    if (!cachedV2Prompts) {
-      cachedV2Prompts = buildEnginePromptsForRepo({
-        targetRepoPath: options.config.targetRepoPath,
-        spec: targetSpec,
-        repoEngines,
-      });
-    }
-    return cachedV2Prompts;
-  };
+  const planPrompts = buildPlanPromptsForRepo({
+    targetRepoPath: options.config.targetRepoPath,
+    spec: targetSpec,
+    repoEngines,
+    missingParams: existingEngineInfo ? missingParams : undefined,
+    existingCollections: existingEngineInfo ? astPatchEligibility?.existingCollections : undefined,
+  });
 
   const baselineCostUsd = computeBaselineCostUsd(
     options.config.auditLogDir,
@@ -650,8 +596,7 @@ export async function runSyncLoop(options: {
   const modelsUsed: string[] = [];
   let completedAttempts = 0;
   let totalTokens = 0;
-  let currentPlanUserPrompt = planPrompts?.userPrompt ?? '';
-  let currentPatchUserPrompt: string | undefined;
+  let currentPlanUserPrompt = planPrompts.userPrompt;
   let lastGates: GateResult[] = [];
   let lastSummary = '';
   let lastRiskFlags: string[] = [];
@@ -669,13 +614,8 @@ export async function runSyncLoop(options: {
     for (let attempt = 0; attempt < totalAttempts; attempt += 1) {
       const shouldUsePrimary = attempt === 0 || (attempt === 1 && options.config.maxRetries >= 2);
       const model = shouldUsePrimary ? options.config.primaryModel : options.config.escalationModel;
-      const isFinalRetryFallback = canUseV3 && attempt > 0 && attempt === options.config.maxRetries;
-      const attemptMode: LlmGenerationMode = canUseV3 && !isFinalRetryFallback ? MODE_PLAN : MODE_PATCH;
-      const attemptPrompts = attemptMode === MODE_PLAN ? planPrompts! : getV2Prompts();
-      const userPrompt =
-        attemptMode === MODE_PLAN
-          ? currentPlanUserPrompt
-          : (currentPatchUserPrompt ?? attemptPrompts.userPrompt);
+      const attemptMode: LlmGenerationMode = MODE_PLAN;
+      const userPrompt = currentPlanUserPrompt;
 
       const planAttemptStartedMs = Date.now();
       let response;
@@ -686,8 +626,8 @@ export async function runSyncLoop(options: {
           model,
           engine: selectedEngineName,
           mode: attemptMode,
-          systemPrompt: attemptPrompts.systemPrompt,
-          sharedContextPrompt: attemptPrompts.sharedContextPrompt,
+          systemPrompt: planPrompts.systemPrompt,
+          sharedContextPrompt: planPrompts.sharedContextPrompt,
           userPrompt,
         });
         modelsUsed.push(model);
@@ -746,19 +686,11 @@ export async function runSyncLoop(options: {
 
         if (!planValidation.passed) {
           lastGates = planValidation.gates;
-          applyRepairPromptUpdate({
-            attemptMode,
+          currentPlanUserPrompt = buildNextPlanUserPrompt({
+            basePlanUserPrompt: planPrompts.userPrompt,
             plan: response.parsed.plan,
             filesToApply: [],
             gateFailuresText: formatGateFailures(planValidation.gates),
-            planUserPrompt: planPrompts?.userPrompt,
-            getV2Prompts,
-            setPlanUserPrompt: (nextPrompt) => {
-              currentPlanUserPrompt = nextPrompt;
-            },
-            setPatchUserPrompt: (nextPrompt) => {
-              currentPatchUserPrompt = nextPrompt;
-            },
           });
           continue;
         }
@@ -828,19 +760,11 @@ export async function runSyncLoop(options: {
           astSafetyPassed: false,
           violationsCount: safetyResult.violations.length,
         });
-        applyRepairPromptUpdate({
-          attemptMode,
+        currentPlanUserPrompt = buildNextPlanUserPrompt({
+          basePlanUserPrompt: planPrompts.userPrompt,
           plan: response.parsed.plan,
           filesToApply,
           gateFailuresText: formatGateFailures([astSafetyGate]),
-          planUserPrompt: planPrompts?.userPrompt,
-          getV2Prompts,
-          setPlanUserPrompt: (nextPrompt) => {
-            currentPlanUserPrompt = nextPrompt;
-          },
-          setPatchUserPrompt: (nextPrompt) => {
-            currentPatchUserPrompt = nextPrompt;
-          },
         });
         continue;
       }
@@ -900,19 +824,11 @@ export async function runSyncLoop(options: {
           );
 
           if (!liveSmokeResult.gate.passed) {
-            applyRepairPromptUpdate({
-              attemptMode,
+            currentPlanUserPrompt = buildNextPlanUserPrompt({
+              basePlanUserPrompt: planPrompts.userPrompt,
               plan: response.parsed.plan,
               filesToApply,
               gateFailuresText: formatGateFailures([liveSmokeResult.gate]),
-              planUserPrompt: planPrompts?.userPrompt,
-              getV2Prompts,
-              setPlanUserPrompt: (nextPrompt) => {
-                currentPlanUserPrompt = nextPrompt;
-              },
-              setPatchUserPrompt: (nextPrompt) => {
-                currentPatchUserPrompt = nextPrompt;
-              },
             });
             continue;
           }
@@ -960,19 +876,11 @@ export async function runSyncLoop(options: {
         return successAudit;
       }
 
-      applyRepairPromptUpdate({
-        attemptMode,
+      currentPlanUserPrompt = buildNextPlanUserPrompt({
+        basePlanUserPrompt: planPrompts.userPrompt,
         plan: response.parsed.plan,
         filesToApply,
         gateFailuresText: formatGateFailures(verification.gates),
-        planUserPrompt: planPrompts?.userPrompt,
-        getV2Prompts,
-        setPlanUserPrompt: (nextPrompt) => {
-          currentPlanUserPrompt = nextPrompt;
-        },
-        setPatchUserPrompt: (nextPrompt) => {
-          currentPatchUserPrompt = nextPrompt;
-        },
       });
     }
 

@@ -99,12 +99,13 @@ test('runSyncLoop aborts immediately when LOOP_ENABLED is false', async () => {
   await assert.rejects(() => runSyncLoop({ config }), /LOOP_ENABLED/);
 });
 
-test('runSyncLoop repairs on primaryModel in v3, escalates to v2 on final retry, and aborts without PR', async () => {
+test('runSyncLoop repairs on primaryModel in v3, escalates to escalationModel in v3 plan mode on final retry, and aborts without PR', async () => {
   const repoDir = createFakeTargetRepo();
   const cacheDir = mkdtempSync(join(tmpdir(), 'loop-cache-'));
   const auditLogDir = mkdtempSync(join(tmpdir(), 'loop-audit-'));
   const modelsRequested: string[] = [];
   const schemasRequested: string[] = [];
+  const capturedUserPrompts: string[] = [];
   let prOpened = false;
 
   try {
@@ -122,9 +123,11 @@ test('runSyncLoop repairs on primaryModel in v3, escalates to v2 on final retry,
       const body = JSON.parse(String(init?.body ?? '{}')) as {
         model: string;
         response_format?: { json_schema?: { name?: string } };
+        messages?: Array<{ role: string; content: unknown }>;
       };
       modelsRequested.push(body.model);
       schemasRequested.push(body.response_format?.json_schema?.name ?? '');
+      capturedUserPrompts.push(String(body.messages?.find((message) => message.role === 'user')?.content ?? ''));
       return new Response(
         JSON.stringify(buildOpenRouterLlmResponseForSchema(body)),
         { status: 200 },
@@ -172,7 +175,9 @@ test('runSyncLoop repairs on primaryModel in v3, escalates to v2 on final retry,
       'openai/gpt-6-luna',
       'anthropic/claude-sonnet-4.5',
     ]);
-    assert.deepEqual(schemasRequested, ['engine_plan', 'engine_plan', 'engine_sync_patch']);
+    assert.deepEqual(schemasRequested, ['engine_plan', 'engine_plan', 'engine_plan']);
+    assert.ok(capturedUserPrompts[2]?.includes('Plan Generated In Previous Attempt'));
+    assert.ok(capturedUserPrompts[2]?.includes('ESLint error'));
     assert.equal(prOpened, false);
   } finally {
     rmSync(repoDir, { recursive: true, force: true });
@@ -478,6 +483,8 @@ test('runSyncLoop resets orphan files between retries and on aborted_gate_failur
   const cacheDir = mkdtempSync(join(tmpdir(), 'loop-reset-cache-'));
   const auditLogDir = mkdtempSync(join(tmpdir(), 'loop-reset-audit-'));
   let llmCallCount = 0;
+  let testFileExistedBeforeAttempt3 = true;
+  let engineFileExistedBeforeAttempt3 = true;
 
   try {
     const fakeFetch: typeof fetch = async (input, init) => {
@@ -492,18 +499,18 @@ test('runSyncLoop resets orphan files between retries and on aborted_gate_failur
         return new Response('', { status: 200 });
       }
       llmCallCount += 1;
+      if (llmCallCount === 3) {
+        testFileExistedBeforeAttempt3 = existsSync(join(repoDir, 'test', 'google_finance.test.mjs'));
+        engineFileExistedBeforeAttempt3 = existsSync(join(repoDir, 'nodes', 'SearchApi', 'engines', 'google_finance.ts'));
+      }
       const body = JSON.parse(String(init?.body ?? '{}')) as {
         model: string;
         response_format?: { json_schema?: { name?: string } };
       };
-      const payload =
-        llmCallCount === 1
-          ? createSampleGoogleFinancePlan('sync')
-          : {
-              summary: 'sync',
-              riskFlags: [],
-              files: [{ path: 'nodes/SearchApi/engines/google_finance.ts', content: 'export const v2 = 2;' }],
-            };
+      const payload = createSampleGoogleFinancePlan('sync');
+      if (llmCallCount === 2) {
+        payload.params[0]!.displayName = 'raw_q';
+      }
       return new Response(
         JSON.stringify({
           model: body.model,
@@ -521,18 +528,18 @@ test('runSyncLoop resets orphan files between retries and on aborted_gate_failur
       CACHE_DIR: cacheDir,
       AUDIT_LOG_DIR: auditLogDir,
       COST_LEDGER_PATH: join(auditLogDir, 'cost-ledger.jsonl'),
-      MAX_RETRIES: '1',
+      MAX_RETRIES: '2',
     });
 
-    let testFileExistedOnSecondVerify = true;
+    let testFileExistedOnFirstVerify = false;
     const audit = await runSyncLoop({
       config,
       targetEngine: 'google_finance',
       dryRun: true,
       fetchImpl: fakeFetch,
       verifyImpl: () => {
-        if (llmCallCount === 2) {
-          testFileExistedOnSecondVerify = existsSync(join(repoDir, 'test', 'google_finance.test.mjs'));
+        if (llmCallCount === 1) {
+          testFileExistedOnFirstVerify = existsSync(join(repoDir, 'test', 'google_finance.test.mjs'));
         }
         return {
           passed: false,
@@ -542,7 +549,9 @@ test('runSyncLoop resets orphan files between retries and on aborted_gate_failur
       },
     });
 
-    assert.equal(testFileExistedOnSecondVerify, false);
+    assert.equal(testFileExistedOnFirstVerify, true);
+    assert.equal(testFileExistedBeforeAttempt3, false);
+    assert.equal(engineFileExistedBeforeAttempt3, false);
     assert.equal(audit.status, 'aborted_gate_failure');
     assert.equal(existsSync(join(repoDir, 'nodes', 'SearchApi', 'engines', 'google_finance.ts')), false);
     assert.equal(existsSync(join(repoDir, 'test', 'google_finance.test.mjs')), false);
@@ -626,24 +635,19 @@ test('runSyncLoop passes sharedContextPrompt on initial attempt and v3 repair re
   }
 });
 
-test('runSyncLoop includes current engine and test files and excludes self from siblings on parameterDrift', async () => {
+test('runSyncLoop rejects AST-ineligible existing engine on parameterDrift without falling back to v2 patch mode', async () => {
   const repoDir = createFakeTargetRepo();
   const cacheDir = mkdtempSync(join(tmpdir(), 'loop-drift-cache-'));
   const auditLogDir = mkdtempSync(join(tmpdir(), 'loop-drift-audit-'));
-  let capturedUserPrompt = '';
+  let llmCalled = false;
 
   try {
     writeFileSync(
       join(repoDir, 'nodes', 'SearchApi', 'engines', 'google_jobs.ts'),
       `export const google_jobs = [{ routing: { request: { qs: { q: '={{$value}}' } } } }];`,
     );
-    writeFileSync(
-      join(repoDir, 'nodes', 'SearchApi', 'engines', 'google_news.ts'),
-      `export const google_news = [{ routing: { request: { qs: { q: '={{$value}}' } } } }];`,
-    );
-    writeFileSync(join(repoDir, 'test', 'google_jobs.test.mjs'), '// existing google_jobs test');
 
-    const fakeFetch: typeof fetch = async (input, init) => {
+    const fakeFetch: typeof fetch = async (input) => {
       const url = String(input);
       if (url.includes('openapi/google_jobs.yaml')) {
         return new Response(
@@ -654,31 +658,7 @@ test('runSyncLoop includes current engine and test files and excludes self from 
       if (url.includes('searchapi.io/docs/')) {
         return new Response('', { status: 200 });
       }
-      const body = JSON.parse(String(init?.body ?? '{}')) as {
-        model: string;
-        messages: Array<{ role: string; content: unknown }>;
-      };
-      capturedUserPrompt = String(body.messages.find((message) => message.role === 'user')?.content ?? '');
-      return new Response(
-        JSON.stringify({
-          model: body.model,
-          choices: [
-            {
-              message: {
-                content: JSON.stringify({
-                  summary: 'Update google_jobs',
-                  riskFlags: [],
-                  files: [
-                    { path: 'nodes/SearchApi/engines/google_jobs.ts', content: 'export const updated = true;' },
-                  ],
-                }),
-              },
-            },
-          ],
-          usage: { prompt_tokens: 100, completion_tokens: 30, cost: 0.005 },
-        }),
-        { status: 200 },
-      );
+      throw new Error(`Unexpected fetch: ${url}`);
     };
 
     const config = loadConfig({
@@ -690,23 +670,121 @@ test('runSyncLoop includes current engine and test files and excludes self from 
       COST_LEDGER_PATH: join(auditLogDir, 'cost-ledger.jsonl'),
     });
 
+    await assert.rejects(
+      () =>
+        runSyncLoop({
+          config,
+          targetEngine: 'google_jobs',
+          dryRun: true,
+          fetchImpl: fakeFetch,
+          llmClient: {
+            totalSpentUsd: 0,
+            generateFiles: async () => {
+              llmCalled = true;
+              throw new Error('LLM must not be called for AST-ineligible existing engines');
+            },
+          },
+        }),
+      /not eligible for AST patching/,
+    );
+    assert.equal(llmCalled, false);
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(cacheDir, { recursive: true, force: true });
+    rmSync(auditLogDir, { recursive: true, force: true });
+  }
+});
+
+test('runSyncLoop escalates final retry to escalationModel while staying strictly in plan mode with repair feedback', async () => {
+  const repoDir = createFakeTargetRepo();
+  const cacheDir = mkdtempSync(join(tmpdir(), 'loop-escalate-plan-cache-'));
+  const auditLogDir = mkdtempSync(join(tmpdir(), 'loop-escalate-plan-audit-'));
+  const llmRequests: Array<{ model: string; mode: string | undefined; userPrompt: string }> = [];
+  let verifyAttempt = 0;
+
+  try {
+    mkdirSync(join(cacheDir, 'openapi'), { recursive: true });
+    writeFileSync(
+      join(cacheDir, 'openapi', 'google_finance.yaml'),
+      `openapi: 3.0.0\ninfo:\n  title: Google Finance\npaths:\n  /search:\n    get:\n      parameters:\n        - name: q\n          in: query\n          required: true\n          schema:\n            type: string\n`,
+    );
+
+    const config = loadConfig({
+      LOOP_ENABLED: 'true',
+      OPENROUTER_API_KEY: 'test-key',
+      TARGET_REPO_PATH: repoDir,
+      CACHE_DIR: cacheDir,
+      AUDIT_LOG_DIR: auditLogDir,
+      COST_LEDGER_PATH: join(auditLogDir, 'cost-ledger.jsonl'),
+      MAX_RETRIES: '2',
+    });
+
     const audit = await runSyncLoop({
       config,
-      targetEngine: 'google_jobs',
+      targetEngine: 'google_finance',
       dryRun: true,
-      fetchImpl: fakeFetch,
-      verifyImpl: () => ({
-        passed: true,
-        gates: [{ name: 'lint', passed: true, output: 'ok' }],
-        missingParams: [],
-      }),
+      offline: true,
+      llmClient: {
+        totalSpentUsd: 0.003,
+        generateFiles: async (request) => {
+          llmRequests.push({
+            model: request.model,
+            mode: request.mode,
+            userPrompt: request.userPrompt,
+          });
+          const plan = createSampleGoogleFinancePlan(`Attempt ${llmRequests.length}`);
+          return {
+            rawText: JSON.stringify(plan),
+            model: request.model,
+            usage: { promptTokens: 50, completionTokens: 25, cachedTokens: 0, costUsd: 0.001 },
+            parsed: {
+              summary: plan.summary,
+              riskFlags: [],
+              files: [],
+              catalog: plan.catalog,
+              plan,
+            },
+          };
+        },
+      },
+      verifyImpl: () => {
+        verifyAttempt += 1;
+        if (verifyAttempt === 1) {
+          return {
+            passed: false,
+            gates: [{ name: 'lint', passed: false, output: 'lint error on attempt 0' }],
+            missingParams: [],
+          };
+        }
+        if (verifyAttempt === 2) {
+          return {
+            passed: false,
+            gates: [{ name: 'build', passed: false, output: 'build error on attempt 1' }],
+            missingParams: [],
+          };
+        }
+        return {
+          passed: true,
+          gates: [{ name: 'lint', passed: true, output: 'ok' }],
+          missingParams: [],
+        };
+      },
     });
 
     assert.equal(audit.status, 'verified_dry_run');
-    assert.ok(capturedUserPrompt.includes('### Current file to update: nodes/SearchApi/engines/google_jobs.ts'));
-    assert.ok(capturedUserPrompt.includes('### Current file to update: test/google_jobs.test.mjs'));
-    assert.ok(capturedUserPrompt.includes('### Reference file: nodes/SearchApi/engines/google_news.ts'));
-    assert.ok(!capturedUserPrompt.includes('### Reference file: nodes/SearchApi/engines/google_jobs.ts'));
+    assert.equal(audit.attempts, 3);
+    assert.deepEqual(
+      llmRequests.map((request) => request.model),
+      ['openai/gpt-6-luna', 'openai/gpt-6-luna', 'anthropic/claude-sonnet-4.5'],
+    );
+    assert.deepEqual(
+      llmRequests.map((request) => request.mode),
+      ['plan', 'plan', 'plan'],
+    );
+    assert.ok(llmRequests[1]?.userPrompt.includes('Plan Generated In Previous Attempt'));
+    assert.ok(llmRequests[1]?.userPrompt.includes('lint error on attempt 0'));
+    assert.ok(llmRequests[2]?.userPrompt.includes('Plan Generated In Previous Attempt'));
+    assert.ok(llmRequests[2]?.userPrompt.includes('build error on attempt 1'));
   } finally {
     rmSync(repoDir, { recursive: true, force: true });
     rmSync(cacheDir, { recursive: true, force: true });
