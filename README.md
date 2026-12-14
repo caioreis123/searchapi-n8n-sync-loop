@@ -20,22 +20,22 @@ Most of the work—discovering engines, caching OpenAPI specs, sanitizing descri
                                                             │
   [6. Replay Evals]         [5. Draft PR Handoff] ◀── [4. Apply & Verify]
    5 real engines x          Target FORK_REPO only     Allowlisted paths +
-   2 models -> scorecard.md  + audit-logs/*.json       9 gates (3 plan + 5 repo + live-api-smoke)
+   2 models -> scorecard.md  + audit-logs/*.json       10 checks (3 LLM-response + 6 code + live smoke)
 ```
 
 1. **Discovery & Sanitized Parsing (`src/openapi/`):** Scrapes public engine slugs from `https://www.searchapi.io/docs/google`, fetches `https://www.searchapi.io/openapi/<engine>.yaml` with `If-None-Match` ETag caching into `.cache/openapi/`, and strips untrusted instruction patterns from descriptions.
 2. **Zero-LLM Drift Detection (`src/detector/`):** Scans `nodes/SearchApi/engines/*.ts` for `routing.request.qs` keys and diffs against parsed OpenAPI specs to report `missingEngines` and `parameterDrift`.
 3. **LLM Adapter & Prompt Builder (`src/llm/`):** Selects `OpenRouterClient` (`LLM_PROVIDER=openrouter`, `/chat/completions` with temperature `0` and JSON response format) or `ClaudeCliClient` (`LLM_PROVIDER=claude-cli`, `claude -p --output-format json` with tools and MCP disabled), injecting 2 sibling engine reference files, catalog files (`index.ts`, `groups.ts`, `actions.ts`), and `test/bing-pagination.test.mjs`.
 4. **Least-Privilege Applier & Verification Gates (`src/generator/validate-plan.ts`, `src/runner/apply.ts`, `src/runner/verify.ts`, `src/runner/live-smoke.ts`):**
-   - Before writing any files in `plan` mode, runs 3 deterministic semantic plan gates: `catalog-group` (prefix-to-group mapping and camelCase/collision/duplication checks), `omit-when-zero` (blocks `omitWhenZero: true` when `0` is valid), and `ux-quality` (rejects empty/snake_case/placeholder labels, missing `collectionDisplayName`, and single-bucket sprawl across distinct parameter families).
+   - Before writing any files in `plan` mode, runs 3 deterministic LLM-response validation checks: `catalog-group` (prefix-to-group mapping and camelCase/collision/duplication checks), `omit-when-zero` (blocks `omitWhenZero: true` when `0` is valid), and `ux-quality` (rejects empty/snake_case/placeholder labels, missing `collectionDisplayName`, and single-bucket sprawl across distinct parameter families).
    - Path allowlist restricts writes strictly to:
      - `nodes/SearchApi/engines/<engine>.ts`
      - `nodes/SearchApi/engines/index.ts`
      - `nodes/SearchApi/shared/groups.ts`
      - `nodes/SearchApi/shared/actions.ts`
      - `test/<engine>.test.mjs`
-   - Runs 5 repo verification gates: `check:enums --strict` (with an isolated `OPENAPI_DIR`), `npm run lint`, `npm run build`, `npm test`, and `openapi-parity`.
-   - Runs the 9th gate (`live-api-smoke`, `src/runner/live-smoke.ts`) after all 5 repo gates pass when `SEARCH_API_KEY` is configured: sends a controlled `GET https://www.searchapi.io/api/v1/search` request with `Authorization: Bearer <SEARCH_API_KEY>` (never exposed to `verify.ts` child-process `env`, URLs, logs, or PR bodies), verifies `HTTP 200` and `search_metadata.status === 'Success'`, flags stale OpenAPI YAML parameters (`HTTP 400/422` failure or missing `search_parameters` echo warnings), skips cleanly when `SEARCH_API_KEY` is unset or a required ID parameter (`data_id`, `place_id`, `asin`, `video_id`) lacks a deterministic sample, and appends a `## Live API Smoke Evidence` section to the Draft PR description.
+   - Runs 6 generated-code validation checks: pre-write TypeScript AST safety (`ast-safety`, blocking unsafe imports/calls before disk write and re-checked in `verify.ts`), `check:enums --strict` (with an isolated `OPENAPI_DIR`), `npm run lint`, `npm run build`, `npm test` (inside a hardened `--network=none --read-only` Docker sandbox), and `openapi-parity`.
+   - Runs the 10th check (`live-api-smoke`, `src/runner/live-smoke.ts`) after all 9 offline checks pass when `SEARCH_API_KEY` is configured: sends a controlled `GET https://www.searchapi.io/api/v1/search` request with `Authorization: Bearer <SEARCH_API_KEY>` (never exposed to `verify.ts` child-process `env`, URLs, logs, or PR bodies), verifies `HTTP 200` and `search_metadata.status === 'Success'`, flags stale OpenAPI YAML parameters (`HTTP 400/422` failure or missing `search_parameters` echo warnings), skips cleanly when `SEARCH_API_KEY` is unset or a required ID parameter (`data_id`, `place_id`, `asin`, `video_id`) lacks a deterministic sample, and appends a `## Live API Smoke Evidence` section to the Draft PR description.
 5. **Repair Loop & Draft PR Handoff (`src/runner/loop.ts`, `src/handoff/pr.ts`):** Retries up to `MAX_RETRIES` (default `2`) strictly in v3 JSON `EnginePlan` mode (`ENGINE_PLAN_SCHEMA`), escalating only the model to `OPENROUTER_ESCALATION_MODEL` on the final retry (no raw-code LLM fallback), writes JSON telemetry to `audit-logs/run-<timestamp>.json`, and opens a Draft PR on `FORK_REPO` via `gh` (never upstream).
 6. **Replay Evals (`src/evals/`):** Strips existing engines in isolated git worktrees and replays generation across models (configurable via `--models` or `EVAL_MODELS`) to measure gate pass rate, `Group Match`, parameter recall/precision, attempts, cost, and latency.
 
@@ -137,7 +137,7 @@ npm install
 | `OPENROUTER_API_KEY` | `""` | Required for `run` and `eval` when `LLM_PROVIDER=openrouter`. |
 | `ANTHROPIC_API_KEY` | `""` | Required for `npm run eval -- --batch` via Anthropic Message Batches API. |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Base URL for Anthropic Batch API requests. |
-| `SEARCH_API_KEY` | `""` | Optional SearchApi API key for the 9th gate (`live-api-smoke`); never passed to `npm build` / `npm test` child-process `env` or logged. |
+| `SEARCH_API_KEY` | `""` | Optional SearchApi API key for the 10th check (`live-api-smoke`); never passed to `npm build` / `npm test` child-process `env` or logged. |
 | `OPENROUTER_PRIMARY_MODEL` | `openai/gpt-6-luna` (or `haiku` for `claude-cli`) | Initial model used on attempt 1. |
 | `OPENROUTER_ESCALATION_MODEL` | `anthropic/claude-sonnet-4.5` (or `sonnet` for `claude-cli`) | Model used on repair retries. |
 | `EVAL_MODELS` | `undefined` | Optional comma-separated model list fallback for `eval` when `--models` is omitted. |
@@ -204,7 +204,7 @@ The loop applies six cost-control principles across local runs, evals, and CI:
 - `redfin_search` (`medium`)
 - `youtube_comments` (`complex`)
 
-Each fixture is stripped from a detached git worktree, regenerated in `--dry-run` mode, verified against all 3 semantic plan gates (`catalog-group`, `omit-when-zero`, `ux-quality`) and 5 repo verification gates, and scored for `Group Match` plus parameter recall and precision against the ground-truth engine source. Pass `--models m1,m2,m3` (or `EVAL_MODELS`) to benchmark any comma-separated list of models, `--runs <N>` to repeat each model/fixture pair and compute Wilson 95% CI (`Pass Rate (95% CI)`) plus `Std Cost`, `--min-pass-rate <0..1>` to fail CI (`exit 1`) if any model falls below threshold, and `--offline` to replay strictly from cached `.cache/openapi/*.yaml` files. Results are written to `eval-output/scorecard.md` and `eval-output/eval-results.json`.
+Each fixture is stripped from a detached git worktree, regenerated in `--dry-run` mode, verified against all 9 offline deterministic checks (3 LLM-response checks: `catalog-group`, `omit-when-zero`, `ux-quality`; plus 6 generated-code checks: `ast-safety`, `check:enums --strict`, `lint`, `build`, `test`, `openapi-parity`), and scored for `Group Match` plus parameter recall and precision against the ground-truth engine source. Pass `--models m1,m2,m3` (or `EVAL_MODELS`) to benchmark any comma-separated list of models, `--runs <N>` to repeat each model/fixture pair and compute Wilson 95% CI (`Pass Rate (95% CI)`) plus `Std Cost`, `--min-pass-rate <0..1>` to fail CI (`exit 1`) if any model falls below threshold, and `--offline` to replay strictly from cached `.cache/openapi/*.yaml` files. Results are written to `eval-output/scorecard.md` and `eval-output/eval-results.json`.
 
 ## Observability & Reproducibility
 
@@ -260,7 +260,7 @@ Each fixture is stripped from a detached git worktree, regenerated in `--dry-run
 | `google/gemini-3.1-flash-lite` | `5/5` | `5/5` | `$0.0192` | `$0.0038` | `$0.0019` | `$1.14` / `$0.57` | `13440` |
 | `deepseek/deepseek-v4-flash` | `4/5` (`redfin_search` failed) | `4/5` | `$0.0017` | `$0.0003` | `$0.0002` | — | `22483` |
 
-- **Why `openai/gpt-6-luna` wins for production:** `100%` first-attempt pass rate across all 8 offline gates (5 repo gates + 3 semantic plan gates), `5/5` exact catalog group match, fastest (`12.0s` avg), and **3.5x cheaper** than `claude-haiku-5.5` (`$0.0037` vs `$0.0128` total across 5 engines).
+- **Why `openai/gpt-6-luna` wins for production:** `100%` first-attempt pass rate across all 9 offline checks (3 LLM-response checks + 6 generated-code checks including AST safety), `5/5` exact catalog group match, fastest (`12.0s` avg), and **3.5x cheaper** than `claude-haiku-5.5` (`$0.0037` vs `$0.0128` total across 5 engines).
 - **Why semantic gates mattered:** `claude-haiku-5.5` (`google_jobs`, `redfin_search`) and `gemini-3.1-flash-lite` (`redfin_search`) each caught a plan issue on attempt 1 and self-repaired on attempt 2; `deepseek-v4-flash` failed cleanly on `redfin_search` without shipping broken code.
 
 ### Live Drift Scan Snapshot (`npm run detect`, `$0.00` LLM cost)
